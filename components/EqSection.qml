@@ -2,6 +2,7 @@ import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
 import qs.Commons
+import qs.Commons as Commons
 import qs.Ui
 
 // 4. 10-BAND PIPEWIRE EQ
@@ -109,7 +110,7 @@ ColumnLayout {
           height: 8
           radius: 4
           anchors.verticalCenter: parent.verticalCenter
-          color: parent.parent.aeqOn ? "#98e28c" : "#f7768e"
+          color: parent.parent.aeqOn ? Commons.Color.pick("success", "green") : Commons.Color.urgent
         }
 
         Text {

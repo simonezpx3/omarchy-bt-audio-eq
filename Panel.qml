@@ -161,7 +161,7 @@ Panel {
 
       Rectangle {
         Layout.fillWidth: true
-        height: 1
+        Layout.preferredHeight: 1
         color: Qt.rgba(root.foreground.r, root.foreground.g, root.foreground.b, 0.08)
       }
 

@@ -2,6 +2,7 @@ import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
 import qs.Commons
+import qs.Commons as Commons
 import qs.Ui
 
 ColumnLayout {
@@ -256,7 +257,7 @@ ColumnLayout {
                   height: 8
                   radius: 4
                   anchors.verticalCenter: parent.verticalCenter
-                  color: adapterItem.isAdapterPowered ? "#98e28c" : "#f7768e"
+                  color: adapterItem.isAdapterPowered ? Commons.Color.pick("success", "green") : Commons.Color.urgent
                 }
 
                 Text {
