@@ -410,6 +410,21 @@ def _active_graphic_overlay(state: dict) -> list[float]:
     return list(state.get("bands", [0.0] * 10))
 
 
+def activate_eq_sink() -> None:
+    """Set effect_input.bt_eq as default sink and ensure it is unmuted."""
+    for cmd in (
+        ["pactl", "set-default-sink", "effect_input.bt_eq"],
+        ["pactl", "set-sink-mute", "effect_input.bt_eq", "0"],
+    ):
+        subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=3,
+            check=False,
+        )
+
+
 def apply_eq_live(state: dict, pw_nodes: list[dict] | None = None) -> tuple[bool, str]:
     node_id = find_eq_node_id(pw_nodes=pw_nodes)
     if not node_id:
@@ -448,13 +463,7 @@ def apply_eq_live(state: dict, pw_nodes: list[dict] | None = None) -> tuple[bool
         return False, res.stderr.strip() or "pw-cli set-param failed"
 
     if state["enabled"]:
-        subprocess.run(
-            ["pactl", "set-default-sink", "effect_input.bt_eq"],
-            capture_output=True,
-            text=True,
-            timeout=3,
-            check=False,
-        )
+        activate_eq_sink()
     else:
         target_sink = find_bt_sink_name()
         if not target_sink:

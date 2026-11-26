@@ -28,6 +28,7 @@ from eq_manager import (
     _extract_overlay,
     _fetch_bounded_text,  # noqa: F401
     _load_pw_dump,
+    activate_eq_sink,
     apply_eq_live,
     find_eq_node_id,
     load_eq_state,
@@ -103,13 +104,7 @@ def build_status(ok: bool = True, error: str = "") -> dict:
             check=False,
         )
         if ds.returncode == 0 and ds.stdout.strip() != "effect_input.bt_eq" and find_eq_node_id(pw_nodes=pw_nodes):
-            subprocess.run(
-                ["pactl", "set-default-sink", "effect_input.bt_eq"],
-                capture_output=True,
-                text=True,
-                timeout=3,
-                check=False,
-            )
+            activate_eq_sink()
 
     qspec = get_quality_spec(active_codec)
     force_rate, clock_rate = get_system_rate_info()
