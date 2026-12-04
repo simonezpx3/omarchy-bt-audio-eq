@@ -109,7 +109,7 @@ Panel {
       // 1. HERO HEADER
       Item {
         Layout.fillWidth: true
-        implicitHeight: Math.max(heroIcon.implicitHeight, heroLabels.implicitHeight)
+        implicitHeight: Math.max(heroIcon.implicitHeight, heroLabels.implicitHeight, batteryPill.visible ? batteryPill.implicitHeight : 0)
 
         Text {
           id: heroIcon
@@ -126,7 +126,8 @@ Panel {
           id: heroLabels
           anchors.left: heroIcon.right
           anchors.leftMargin: Style.space(12)
-          anchors.right: parent.right
+          anchors.right: batteryPill.visible ? batteryPill.left : parent.right
+          anchors.rightMargin: batteryPill.visible ? Style.space(8) : 0
           anchors.verticalCenter: parent.verticalCenter
           spacing: Style.space(2)
 
@@ -155,6 +156,58 @@ Panel {
             color: Qt.rgba(root.foreground.r, root.foreground.g, root.foreground.b, 0.7)
             font.family: root.uiFont
             font.pixelSize: Style.font.caption
+          }
+        }
+
+        Rectangle {
+          id: batteryPill
+          anchors.right: parent.right
+          anchors.verticalCenter: parent.verticalCenter
+          readonly property bool hasBattery: Boolean(root.hostWidget && root.hostWidget.deviceName && root.tel && root.tel.battery !== undefined && root.tel.battery !== null && root.tel.battery >= 0)
+          readonly property int pct: hasBattery ? Number(root.tel.battery) : 0
+          readonly property color pillColor: pct <= 15 ? "#f7768e" : (pct <= 30 ? "#e0af68" : root.foreground)
+          readonly property string splitText: {
+            if (!root.tel) return "";
+            const parts = [];
+            if (root.tel.batteryLeft !== undefined && root.tel.batteryLeft !== null) parts.push("L " + root.tel.batteryLeft);
+            if (root.tel.batteryRight !== undefined && root.tel.batteryRight !== null) parts.push("R " + root.tel.batteryRight);
+            if (root.tel.batteryCase !== undefined && root.tel.batteryCase !== null) parts.push("C " + root.tel.batteryCase);
+            return parts.join(" · ");
+          }
+          visible: hasBattery
+          implicitWidth: batteryCol.implicitWidth
+          implicitHeight: batteryCol.implicitHeight
+          color: "transparent"
+          border.width: 0
+
+          Column {
+            id: batteryCol
+            anchors.centerIn: parent
+            spacing: 1
+
+            Text {
+              anchors.horizontalCenter: parent.horizontalCenter
+              text: {
+                const p = batteryPill.pct;
+                const icon = p >= 90 ? "󰁹" : (p >= 70 ? "󰂀" : (p >= 45 ? "󰁾" : (p >= 20 ? "󰁼" : "󰁺")));
+                return icon + " " + p + "%";
+              }
+              textFormat: Text.PlainText
+              color: batteryPill.pillColor
+              font.family: root.uiFont
+              font.pixelSize: Style.font.caption
+              font.bold: true
+            }
+
+            Text {
+              anchors.horizontalCenter: parent.horizontalCenter
+              visible: batteryPill.splitText.length > 0
+              text: batteryPill.splitText
+              textFormat: Text.PlainText
+              color: Qt.rgba(batteryPill.pillColor.r, batteryPill.pillColor.g, batteryPill.pillColor.b, 0.75)
+              font.family: root.uiFont
+              font.pixelSize: Math.max(9, Style.font.caption - 2)
+            }
           }
         }
       }

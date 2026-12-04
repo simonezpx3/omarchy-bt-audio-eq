@@ -206,3 +206,96 @@ def get_bt_adapters(active_hci: str = "", active_card: str = "") -> list[dict]:
         for item in adapters:
             item["paired"] = item["active"]
     return adapters
+
+
+def _parse_upower_percentage(device_path: str) -> int | None:
+    """Return integer battery percentage (0-100) from a UPower device path, or None."""
+    try:
+        res = subprocess.run(
+            ["upower", "-i", device_path],
+            capture_output=True,
+            text=True,
+            timeout=2,
+            check=False,
+        )
+        if res.returncode == 0:
+            m = re.search(r"percentage:\s*(\d+)%", res.stdout)
+            if m:
+                val = int(m.group(1))
+                return max(0, min(100, val))
+    except (OSError, subprocess.SubprocessError, ValueError):
+        pass
+    return None
+
+
+def get_bt_battery_telemetry(mac: str, hci: str = "") -> dict:
+    """Query BlueZ Battery1 and UPower for main and optional L/R/Case battery levels."""
+    result: dict[str, int | None] = {
+        "battery": None,
+        "batteryLeft": None,
+        "batteryRight": None,
+        "batteryCase": None,
+    }
+    if not mac:
+        return result
+
+    mac_under = mac.strip().upper().replace(":", "_")
+    hci_name = hci.strip() or "hci0"
+    bluez_path = f"/org/bluez/{hci_name}/dev_{mac_under}"
+
+    try:
+        res = subprocess.run(
+            [
+                "busctl",
+                "get-property",
+                "org.bluez",
+                bluez_path,
+                "org.bluez.Battery1",
+                "Percentage",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=2,
+            check=False,
+        )
+        if res.returncode == 0:
+            m = re.match(r"^\s*y\s+(\d+)\s*$", res.stdout)
+            if m:
+                result["battery"] = max(0, min(100, int(m.group(1))))
+    except (OSError, subprocess.SubprocessError, ValueError):
+        pass
+
+    if result["battery"] is None:
+        result["battery"] = _parse_upower_percentage(
+            f"/org/freedesktop/UPower/devices/headset_dev_{mac_under}"
+        )
+
+    try:
+        up_list = subprocess.run(
+            ["upower", "-e"],
+            capture_output=True,
+            text=True,
+            timeout=2,
+            check=False,
+        )
+        if up_list.returncode == 0:
+            for line in up_list.stdout.splitlines():
+                up_path = line.strip()
+                if mac_under not in up_path.upper():
+                    continue
+                low = up_path.lower()
+                if "left" in low and result["batteryLeft"] is None:
+                    result["batteryLeft"] = _parse_upower_percentage(up_path)
+                elif "right" in low and result["batteryRight"] is None:
+                    result["batteryRight"] = _parse_upower_percentage(up_path)
+                elif "case" in low and result["batteryCase"] is None:
+                    result["batteryCase"] = _parse_upower_percentage(up_path)
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+    if result["battery"] is None:
+        buds = [v for v in (result["batteryLeft"], result["batteryRight"]) if v is not None]
+        if buds:
+            result["battery"] = min(buds)
+
+    return result

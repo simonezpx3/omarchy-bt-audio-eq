@@ -20,6 +20,13 @@ ColumnLayout {
   Layout.fillWidth: true
   spacing: Style.space(6)
 
+  Connections {
+    target: eqRoot.hostWidget
+    function onSpectrumLevelsChanged() {
+      spectrumCanvas.requestPaint();
+    }
+  }
+
   // Dedicated full-width AutoEq row (search selector + ON/OFF toggle)
   RowLayout {
     Layout.fillWidth: true
@@ -151,6 +158,98 @@ ColumnLayout {
     onProfileApplied: eqRoot.autoeqOpen = false
   }
 
+  RowLayout {
+    Layout.fillWidth: true
+    spacing: Style.space(6)
+    readonly property bool preampOn: Boolean(eqRoot.eq && eqRoot.eq.enabled && eqRoot.eq.preampEnabled !== false)
+    readonly property real preampVal: (eqRoot.eq && eqRoot.eq.preampDb !== undefined) ? Number(eqRoot.eq.preampDb) : 0.0
+
+    BorderSurface {
+      Layout.fillWidth: true
+      implicitHeight: preampBarRow.implicitHeight + Style.space(10)
+      radius: Style.cornerRadius
+      color: Qt.rgba(eqRoot.foreground.r, eqRoot.foreground.g, eqRoot.foreground.b, 0.03)
+      borderSpec: Border.controlSpec("normal", eqRoot.foreground, eqRoot.accent)
+
+      RowLayout {
+        id: preampBarRow
+        anchors.left: parent.left
+        anchors.right: parent.right
+        anchors.verticalCenter: parent.verticalCenter
+        anchors.leftMargin: Style.space(8)
+        anchors.rightMargin: Style.space(8)
+        spacing: Style.space(8)
+
+        Text {
+          Layout.alignment: Qt.AlignVCenter
+          text: "Auto-Preamp"
+          textFormat: Text.PlainText
+          color: Qt.rgba(eqRoot.foreground.r, eqRoot.foreground.g, eqRoot.foreground.b, 0.65)
+          font.family: eqRoot.uiFont
+          font.pixelSize: Style.font.caption
+          font.bold: true
+        }
+
+        Text {
+          Layout.fillWidth: true
+          Layout.alignment: Qt.AlignVCenter
+          horizontalAlignment: Text.AlignRight
+          text: parent.parent.parent.preampOn ? (parent.parent.parent.preampVal.toFixed(1) + " dB") : "0.0 dB"
+          textFormat: Text.PlainText
+          color: (parent.parent.parent.preampOn && parent.parent.parent.preampVal < -0.05) ? eqRoot.accent : Qt.rgba(eqRoot.foreground.r, eqRoot.foreground.g, eqRoot.foreground.b, 0.55)
+          font.family: eqRoot.uiFont
+          font.pixelSize: Style.font.caption
+          font.features: ({ "tnum": 1 })
+        }
+      }
+    }
+
+    CursorSurface {
+      readonly property bool pOn: parent.preampOn
+      implicitWidth: preampToggleRow.implicitWidth + Style.space(14)
+      implicitHeight: preampBarRow.implicitHeight + Style.space(10)
+      current: pOn
+      hasCursor: preampToggleMouse.containsMouse
+      bordered: true
+      foreground: eqRoot.foreground
+      accent: eqRoot.accent
+
+      Row {
+        id: preampToggleRow
+        anchors.centerIn: parent
+        spacing: Style.space(5)
+
+        Rectangle {
+          width: 8
+          height: 8
+          radius: 4
+          anchors.verticalCenter: parent.verticalCenter
+          color: parent.parent.pOn ? Commons.Color.pick("success", "green") : Commons.Color.urgent
+        }
+
+        Text {
+          anchors.verticalCenter: parent.verticalCenter
+          text: parent.parent.pOn ? "ON" : "OFF"
+          textFormat: Text.PlainText
+          color: parent.parent.pOn ? eqRoot.accent : Qt.rgba(eqRoot.foreground.r, eqRoot.foreground.g, eqRoot.foreground.b, 0.7)
+          font.family: eqRoot.uiFont
+          font.pixelSize: Style.font.caption
+          font.bold: true
+        }
+      }
+
+      MouseArea {
+        id: preampToggleMouse
+        anchors.fill: parent
+        hoverEnabled: true
+        cursorShape: Qt.PointingHandCursor
+        onClicked: {
+          if (eqRoot.hostWidget) eqRoot.hostWidget.togglePreamp();
+        }
+      }
+    }
+  }
+
   GridLayout {
     Layout.fillWidth: true
     columns: 3
@@ -242,6 +341,90 @@ ColumnLayout {
     radius: Style.cornerRadius
     color: Qt.rgba(eqRoot.foreground.r, eqRoot.foreground.g, eqRoot.foreground.b, 0.03)
     borderSpec: Border.controlSpec("normal", eqRoot.foreground, eqRoot.accent)
+
+    Canvas {
+      id: spectrumCanvas
+      anchors.left: parent.left
+      anchors.right: parent.right
+      anchors.top: parent.top
+      anchors.bottom: parent.bottom
+      anchors.leftMargin: Style.space(10)
+      anchors.rightMargin: Style.space(10)
+      anchors.topMargin: Style.space(26)
+      anchors.bottomMargin: Style.space(24)
+      antialiasing: true
+      onWidthChanged: requestPaint()
+      onHeightChanged: requestPaint()
+
+      onPaint: {
+        const ctx = getContext("2d");
+        ctx.clearRect(0, 0, width, height);
+        const lvls = eqRoot.hostWidget ? eqRoot.hostWidget.spectrumLevels : [];
+        const peaks = eqRoot.hostWidget ? eqRoot.hostWidget.spectrumPeaks : [];
+        if (!lvls || lvls.length < 2 || width <= 0 || height <= 0) return;
+
+        const n = lvls.length;
+        const c = eqRoot.accent;
+
+        function makePoints(arr) {
+          let maxV = 0;
+          const pts = [];
+          for (let i = 0; i < n; i++) {
+            const v = Math.max(0, Math.min(1, Number(arr[i])));
+            if (v > maxV) maxV = v;
+            pts.push({
+              x: (i / (n - 1)) * width,
+              y: height - v * (height - 2) - 1
+            });
+          }
+          return { pts: pts, maxV: maxV };
+        }
+
+        function traceSpline(pts) {
+          ctx.beginPath();
+          ctx.moveTo(pts[0].x, pts[0].y);
+          for (let i = 1; i < n - 1; i++) {
+            const midX = (pts[i].x + pts[i + 1].x) / 2;
+            const midY = (pts[i].y + pts[i + 1].y) / 2;
+            ctx.quadraticCurveTo(pts[i].x, pts[i].y, midX, midY);
+          }
+          ctx.lineTo(pts[n - 1].x, pts[n - 1].y);
+        }
+
+        if (peaks && peaks.length === n) {
+          const pk = makePoints(peaks);
+          if (pk.maxV >= 0.005) {
+            traceSpline(pk.pts);
+            ctx.strokeStyle = Qt.rgba(c.r, c.g, c.b, 0.28);
+            ctx.lineWidth = 1.0;
+            ctx.stroke();
+          }
+        }
+
+        const live = makePoints(lvls);
+        if (live.maxV < 0.005) return;
+
+        const grad = ctx.createLinearGradient(0, 0, 0, height);
+        grad.addColorStop(0, Qt.rgba(c.r, c.g, c.b, 0.22));
+        grad.addColorStop(1, Qt.rgba(c.r, c.g, c.b, 0.02));
+
+        traceSpline(live.pts);
+        ctx.strokeStyle = Qt.rgba(c.r, c.g, c.b, 0.14);
+        ctx.lineWidth = 4.5;
+        ctx.stroke();
+
+        traceSpline(live.pts);
+        ctx.strokeStyle = Qt.rgba(c.r, c.g, c.b, 0.65);
+        ctx.lineWidth = 1.5;
+        ctx.stroke();
+
+        ctx.lineTo(width, height);
+        ctx.lineTo(0, height);
+        ctx.closePath();
+        ctx.fillStyle = grad;
+        ctx.fill();
+      }
+    }
 
     RowLayout {
       id: eqRow

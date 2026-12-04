@@ -12,6 +12,9 @@ BarWidget {
 
   property alias anchorButton: button
   property bool opened: false
+  property bool waveOverlayEnabled: false
+  property var spectrumLevels: [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]
+  property var spectrumPeaks: [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]
   property bool busy: false
   property string currentQuality: "mq"
   property string currentLabel: "MQ"
@@ -31,6 +34,8 @@ BarWidget {
     enabled: false,
     preset: "Flat",
     autoeq: "",
+    preampEnabled: true,
+    preampDb: 0.0,
     bands: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
   })
   property var telemetry: ({
@@ -46,7 +51,11 @@ BarWidget {
     xruns: 0,
     usbPower: "",
     usbStatus: "",
-    adapterHw: ""
+    adapterHw: "",
+    battery: null,
+    batteryLeft: null,
+    batteryRight: null,
+    batteryCase: null
   })
 
   readonly property string scriptPath: Qt.resolvedUrl("scripts/bt_ldac_quality.py").toString().replace(/^file:\/\//, "")
@@ -183,10 +192,21 @@ BarWidget {
     setProc.running = true;
   }
 
+  function toggleWaveOverlay() {
+    root.waveOverlayEnabled = !root.waveOverlayEnabled;
+  }
+
   function toggleAutoEq() {
     if (setProc.running) return;
     root.lastError = "";
     setProc.command = ["python3", "-B", root.scriptPath, "autoeq-toggle"];
+    setProc.running = true;
+  }
+
+  function togglePreamp() {
+    if (setProc.running) return;
+    root.lastError = "";
+    setProc.command = ["python3", "-B", root.scriptPath, "preamp-toggle"];
     setProc.running = true;
   }
 
@@ -377,24 +397,73 @@ BarWidget {
 
     tooltipText: {
       const codec = root.safeTooltipText((root.telemetry && root.telemetry.codec) ? root.telemetry.codec : "LDAC", 24);
+      const waveState = root.waveOverlayEnabled ? "ON" : "OFF";
       if (!root.deviceName) {
         const sysDev = root.safeTooltipText((root.telemetry && root.telemetry.systemDevice) ? root.telemetry.systemDevice : "System Audio", 64);
         const sample = root.safeTooltipText((root.telemetry && root.telemetry.sample) ? root.telemetry.sample : "", 32);
-        return sysDev + "\n" + codec + (sample ? (" · " + sample) : "") + "\nLeft click: Open panel · Right click: Refresh";
+        return sysDev + "\n" + codec + (sample ? (" · " + sample) : "") + "\nLeft click: Open panel · Right click: Wave (" + waveState + ")";
       }
       const dev = root.safeTooltipText(root.deviceName, 48) + " (" + root.safeTooltipText(root.activeProfile || "no profile", 24) + ")";
       const liveQ = root.safeTooltipText((root.telemetry && root.telemetry.liveQuality) ? root.telemetry.liveQuality.toUpperCase() : "?", 16);
       const xruns = root.telemetry ? (root.telemetry.xruns || 0) : 0;
       const qInfo = root.qualityConfigurable ? ("Conf: " + root.safeTooltipText(root.currentLabel, 16)) : root.safeTooltipText(root.qualityNote || "Fixed profile", 40);
-      return "Bluetooth " + codec + " // " + qInfo + " · Live: " + liveQ + "\n" + dev + " · ERR: " + xruns + "\nLeft click: Switch quality · Right click: Refresh";
+      let batInfo = "";
+      if (root.telemetry && root.telemetry.battery !== null && root.telemetry.battery !== undefined && root.telemetry.battery >= 0) {
+        batInfo = " · " + root.telemetry.battery + "%";
+        const parts = [];
+        if (root.telemetry.batteryLeft !== null && root.telemetry.batteryLeft !== undefined) parts.push("L" + root.telemetry.batteryLeft);
+        if (root.telemetry.batteryRight !== null && root.telemetry.batteryRight !== undefined) parts.push("R" + root.telemetry.batteryRight);
+        if (root.telemetry.batteryCase !== null && root.telemetry.batteryCase !== undefined) parts.push("C" + root.telemetry.batteryCase);
+        if (parts.length > 0) batInfo += " (" + parts.join(" ") + ")";
+      }
+      return "Bluetooth " + codec + " // " + qInfo + " · Live: " + liveQ + "\n" + dev + root.safeTooltipText(batInfo, 32) + " · ERR: " + xruns + "\nLeft click: Switch quality · Right click: Wave (" + waveState + ")";
     }
 
     onPressed: function(btn) {
       if (btn === Qt.RightButton || btn === 3) {
-        root.refresh();
+        root.toggleWaveOverlay();
       } else {
         root.togglePanel();
       }
+    }
+  }
+
+  Process {
+    id: spectrumProc
+    running: root.opened || root.waveOverlayEnabled
+    command: ["python3", "-B", Qt.resolvedUrl("scripts/live_spectrum.py").toString().replace(/^file:\/\//, "")]
+    stdout: SplitParser {
+      onRead: function(line) {
+        try {
+          const arr = JSON.parse(line);
+          if (Array.isArray(arr) && arr.length === 32) {
+            const prev = root.spectrumPeaks;
+            const nextPeaks = [];
+            for (let i = 0; i < 32; i++) {
+              const p = (prev && prev.length === 32) ? Number(prev[i]) : 0;
+              nextPeaks.push(Math.max(Number(arr[i]), Math.max(0, p - 0.006)));
+            }
+            root.spectrumPeaks = nextPeaks;
+            root.spectrumLevels = arr;
+          }
+        } catch (e) {}
+      }
+    }
+    onRunningChanged: {
+      if (!running) {
+        const z = [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0];
+        root.spectrumPeaks = z;
+        root.spectrumLevels = z;
+      }
+    }
+  }
+
+  Loader {
+    id: waveOverlayLoader
+    active: root.waveOverlayEnabled
+    source: Qt.resolvedUrl("components/WaveOverlay.qml")
+    onLoaded: {
+      if (item) item.hostWidget = root;
     }
   }
 

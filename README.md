@@ -17,6 +17,10 @@ Omarchy Quattro bar widget for controlling Bluetooth A2DP codecs, codec quality,
 - **2-Stage PipeWire EQ + AutoEq**:
   - Stage 1: Parametric EQ (`PK` / `LSC` / `HSC` biquads) from the AutoEq database, automatically paused when Bluetooth disconnects and resumed on reconnect.
   - Stage 2: 10-band ISO graphic EQ (`31 Hz` – `16 kHz`, `±15 dB`) layered on top of Stage 1 with `Bass`, `V-Shape`, `Vocal`, `Warm`, `Flat`, and `Custom` presets.
+  - **Composite Auto-Preamp**: Evaluates the combined RBJ biquad curve (`20 Hz – 20 kHz`) and adjusts the `eq_preamp` gain node live (`ON`/`OFF` toggle, with automatic `60-bt-eq.conf` migration).
+  - **Per-Mode Volume Memory**: Remembers separate `effect_input.bt_eq` volumes for Bluetooth and System Audio so disconnecting BT never causes sudden volume jumps.
+- **Bluetooth Battery Telemetry**: Displays connected headphone battery level in the panel header and tooltip (with automatic `L / R / Case` split when exposed by UPower).
+- **Live 32-Band Spectrum & Click-Through Wave Overlay**: Renders a smooth 32-band FFT curve with glow and peak-hold behind the EQ sliders while the panel is open, plus an optional bottom-edge click-through `WaveOverlay` toggled by right-clicking the bar icon.
 - **Event-Driven Updates**: Uses `pactl subscribe` for instant connect/disconnect/profile updates with zero background Python polling when the panel is closed.
 
 ## Sample Rate Behavior & Limitations
@@ -34,7 +38,7 @@ omarchy plugin add https://github.com/simonezpx3/omarchy-bt-audio-eq.git --enabl
 
 - Omarchy 4 (Quattro / Quickshell)
 - `pipewire`, `wireplumber` (0.5+), `pipewire-pulse` (`pactl`), `pw-dump`, `pw-top`, `pw-metadata`, `pw-cli`
-- `python3` (standard library only)
+- `python3` (standard library for core features; optional `python-numpy` for the live 32-band audio spectrum/wave overlay via local `parec @DEFAULT_MONITOR@` with zero network access)
 - `systemd --user` (for applying WirePlumber/PipeWire config changes)
 
 ## Files & Network Behavior

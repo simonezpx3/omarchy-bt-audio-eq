@@ -11,6 +11,7 @@ from bt_adapters import (
     card_to_mac,
     first_paired_device_on_adapter,
     get_bt_adapters,
+    get_bt_battery_telemetry,
     load_last_bt_device,
     save_last_bt_device,
 )
@@ -31,9 +32,11 @@ from eq_manager import (
     activate_eq_sink,
     apply_eq_live,
     find_eq_node_id,
+    get_eq_sink_volume,
     load_eq_state,
     save_eq_state,
     search_autoeq,
+    set_eq_sink_volume,
     write_pipewire_eq_conf,  # noqa: F401
 )
 from eq_manager import (
@@ -68,14 +71,14 @@ def build_status(ok: bool = True, error: str = "") -> dict:
     quality = read_quality()
     aac_mode = read_aac_mode()
     device, profile, hci, card, codecs = get_bt_device_info()
-    if card:
-        active_mac = card_to_mac(card)
-        if active_mac:
-            save_last_bt_device(active_mac, device)
+    active_mac = card_to_mac(card) if card else ""
+    if active_mac:
+        save_last_bt_device(active_mac, device)
     telemetry = {}
     telemetry.update(get_sink_telemetry())
     telemetry.update(get_pw_top_telemetry(telemetry.get("sinkName", "")))
     telemetry.update(get_usb_power_telemetry(hci))
+    telemetry.update(get_bt_battery_telemetry(active_mac, hci=hci))
     pw_nodes = _load_pw_dump()
     active_codec = telemetry.get("codec") or next((c["label"] for c in codecs if c.get("active")), "")
     bt_connected = bool(device) and not active_codec.upper().startswith("PCM")
@@ -105,6 +108,25 @@ def build_status(ok: bool = True, error: str = "") -> dict:
         )
         if ds.returncode == 0 and ds.stdout.strip() != "effect_input.bt_eq" and find_eq_node_id(pw_nodes=pw_nodes):
             activate_eq_sink()
+
+    current_mode = "bt" if bt_connected else "system"
+    if eq_state.get("enabled"):
+        prev_mode = eq_state.get("lastAudioMode", "")
+        cur_vol = get_eq_sink_volume()
+        if prev_mode and prev_mode != current_mode:
+            if cur_vol >= 0:
+                eq_state[f"{prev_mode}Volume"] = cur_vol
+            target_vol = int(eq_state.get(f"{current_mode}Volume", -1))
+            if target_vol >= 0:
+                set_eq_sink_volume(target_vol)
+            eq_state["lastAudioMode"] = current_mode
+            save_eq_state(eq_state)
+        elif cur_vol >= 0:
+            vol_key = f"{current_mode}Volume"
+            if eq_state.get("lastAudioMode") != current_mode or eq_state.get(vol_key) != cur_vol:
+                eq_state["lastAudioMode"] = current_mode
+                eq_state[vol_key] = cur_vol
+                save_eq_state(eq_state)
 
     qspec = get_quality_spec(active_codec)
     force_rate, clock_rate = get_system_rate_info()
@@ -415,6 +437,13 @@ def main() -> int:
             state["autoeqBands"] = list(state["bands"])
             if not state.get("preset") or state.get("preset") == "Flat":
                 state["preset"] = "Flat"
+        save_eq_state(state)
+        ok, err = apply_eq_live(state)
+        print(json.dumps(build_status(ok=ok, error=err)))
+        return 0 if ok else 1
+    if args[0] == "preamp-toggle":
+        state = load_eq_state()
+        state["preampEnabled"] = not bool(state.get("preampEnabled", True))
         save_eq_state(state)
         ok, err = apply_eq_live(state)
         print(json.dumps(build_status(ok=ok, error=err)))

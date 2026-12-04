@@ -1,6 +1,7 @@
 """PipeWire 2-stage Equalizer and AutoEq profile manager."""
 
 import json
+import math
 import os
 import re
 import subprocess
@@ -69,6 +70,116 @@ AAC_MODE_RE = re.compile(r'(bluez5\.a2dp\.aac\.bitratemode\s*=\s*)(\d+)')
 
 
 
+def _biquad_mag_db(
+    ftype: str,
+    f0: float,
+    q: float,
+    gain_db: float,
+    freqs: list[float],
+    fs: float = 48000.0,
+) -> list[float]:
+    """Compute biquad magnitude response in dB across `freqs` (RBJ cookbook)."""
+    if abs(gain_db) < 1e-4 or f0 <= 0.0 or f0 >= fs / 2.0:
+        return [0.0] * len(freqs)
+
+    A = 10.0 ** (gain_db / 40.0)
+    w0 = 2.0 * math.pi * f0 / fs
+    cos_w0 = math.cos(w0)
+    sin_w0 = math.sin(w0)
+    q_safe = max(0.1, q)
+
+    ft = ftype.upper()
+    if ft in ("LSC", "BQ_LOWSHELF"):
+        alpha = sin_w0 / 2.0 * math.sqrt(max(1e-6, (A + 1.0 / A) * (1.0 / q_safe - 1.0) + 2.0))
+        two_sqrt_a_alpha = 2.0 * math.sqrt(A) * alpha
+        b0 = A * ((A + 1.0) - (A - 1.0) * cos_w0 + two_sqrt_a_alpha)
+        b1 = 2.0 * A * ((A - 1.0) - (A + 1.0) * cos_w0)
+        b2 = A * ((A + 1.0) - (A - 1.0) * cos_w0 - two_sqrt_a_alpha)
+        a0 = (A + 1.0) + (A - 1.0) * cos_w0 + two_sqrt_a_alpha
+        a1 = -2.0 * ((A - 1.0) + (A + 1.0) * cos_w0)
+        a2 = (A + 1.0) + (A - 1.0) * cos_w0 - two_sqrt_a_alpha
+    elif ft in ("HSC", "BQ_HIGHSHELF"):
+        alpha = sin_w0 / 2.0 * math.sqrt(max(1e-6, (A + 1.0 / A) * (1.0 / q_safe - 1.0) + 2.0))
+        two_sqrt_a_alpha = 2.0 * math.sqrt(A) * alpha
+        b0 = A * ((A + 1.0) + (A - 1.0) * cos_w0 + two_sqrt_a_alpha)
+        b1 = -2.0 * A * ((A - 1.0) + (A + 1.0) * cos_w0)
+        b2 = A * ((A + 1.0) + (A - 1.0) * cos_w0 - two_sqrt_a_alpha)
+        a0 = (A + 1.0) - (A - 1.0) * cos_w0 + two_sqrt_a_alpha
+        a1 = 2.0 * ((A - 1.0) - (A + 1.0) * cos_w0)
+        a2 = (A + 1.0) - (A - 1.0) * cos_w0 - two_sqrt_a_alpha
+    else:  # PK / bq_peaking
+        alpha = sin_w0 / (2.0 * q_safe)
+        b0 = 1.0 + alpha * A
+        b1 = -2.0 * cos_w0
+        b2 = 1.0 - alpha * A
+        a0 = 1.0 + alpha / A
+        a1 = -2.0 * cos_w0
+        a2 = 1.0 - alpha / A
+
+    bsum2 = (b0 + b1 + b2) ** 2
+    asum2 = (a0 + a1 + a2) ** 2
+    bmid = 4.0 * (b0 * b1 + 4.0 * b0 * b2 + b1 * b2)
+    amid = 4.0 * (a0 * a1 + 4.0 * a0 * a2 + a1 * a2)
+    bprod = 16.0 * b0 * b2
+    aprod = 16.0 * a0 * a2
+
+    out: list[float] = []
+    for f in freqs:
+        phi = math.sin(math.pi * f / fs) ** 2
+        num = bsum2 - bmid * phi + bprod * (phi * phi)
+        den = asum2 - amid * phi + aprod * (phi * phi)
+        out.append(10.0 * math.log10(max(1e-12, num / max(1e-12, den))))
+    return out
+
+
+_ISO_BAND_SPECS = [
+    ("LSC", 31.0, 0.707),
+    ("PK", 62.0, 1.4),
+    ("PK", 125.0, 1.4),
+    ("PK", 250.0, 1.4),
+    ("PK", 500.0, 1.4),
+    ("PK", 1000.0, 1.4),
+    ("PK", 2000.0, 1.4),
+    ("PK", 4000.0, 1.4),
+    ("PK", 8000.0, 1.4),
+    ("HSC", 16000.0, 0.707),
+]
+
+
+def compute_auto_preamp_db(state: dict) -> float:
+    """Return negative headroom dB from the composite 20 Hz - 20 kHz EQ curve peak."""
+    if not state.get("enabled") or not state.get("preampEnabled", True):
+        return 0.0
+
+    freqs = [20.0 * (1000.0 ** (i / 63.0)) for i in range(64)]
+    total_db = [0.0] * len(freqs)
+
+    aeq_on = bool(state.get("autoeqActive"))
+    if aeq_on:
+        for f in state.get("autoeqFilters", []):
+            mags = _biquad_mag_db(
+                str(f.get("type", "PK")),
+                float(f.get("freq", 1000.0)),
+                float(f.get("q", 1.0)),
+                float(f.get("gain", 0.0)),
+                freqs,
+            )
+            for i in range(len(freqs)):
+                total_db[i] += mags[i]
+
+    bands = state.get("bands", [0.0] * 10)
+    base_bands = state.get("autoeqBaseBands", [0.0] * 10) if aeq_on else [0.0] * 10
+    for idx, (ftype, freq, q_val) in enumerate(_ISO_BAND_SPECS):
+        g = float(bands[idx]) - float(base_bands[idx]) if idx < len(bands) else 0.0
+        if abs(g) >= 1e-4:
+            mags = _biquad_mag_db(ftype, freq, q_val, g, freqs)
+            for i in range(len(freqs)):
+                total_db[i] += mags[i]
+
+    peak_db = min(15.0, max(0.0, max(total_db)))
+    return round(-peak_db, 2)
+
+
 def load_eq_state() -> dict:
     default = {
         "enabled": False,
@@ -81,6 +192,11 @@ def load_eq_state() -> dict:
         "autoeqBands": [0.0] * 10,
         "autoeqBaseBands": [0.0] * 10,
         "autoeqFilters": [],
+        "preampEnabled": True,
+        "preampDb": 0.0,
+        "lastAudioMode": "",
+        "btVolume": -1,
+        "systemVolume": -1,
     }
     if not EQ_STATE_PATH.exists():
         return default
@@ -93,7 +209,7 @@ def load_eq_state() -> dict:
         for lst in (bands, custom, autoeq_b, autoeq_base):
             while len(lst) < 10:
                 lst.append(0.0)
-        return {
+        state = {
             "enabled": bool(data.get("enabled", False)),
             "preset": str(data.get("preset", "Custom")),
             "autoeq": str(data.get("autoeq", "")),
@@ -104,9 +220,49 @@ def load_eq_state() -> dict:
             "autoeqBands": autoeq_b,
             "autoeqBaseBands": autoeq_base,
             "autoeqFilters": list(data.get("autoeqFilters", [])),
+            "preampEnabled": bool(data.get("preampEnabled", True)),
+            "lastAudioMode": str(data.get("lastAudioMode", "")),
+            "btVolume": int(data.get("btVolume", -1)),
+            "systemVolume": int(data.get("systemVolume", -1)),
         }
+        state["preampDb"] = compute_auto_preamp_db(state)
+        return state
     except (OSError, json.JSONDecodeError, ValueError, TypeError):
         return default
+
+
+def get_eq_sink_volume() -> int:
+    """Return current volume percentage (0..150) of effect_input.bt_eq, or -1."""
+    try:
+        res = subprocess.run(
+            ["pactl", "get-sink-volume", "effect_input.bt_eq"],
+            capture_output=True,
+            text=True,
+            timeout=2,
+            check=False,
+        )
+        if res.returncode == 0:
+            m = re.search(r"(\d+)%", res.stdout)
+            if m:
+                return max(0, min(150, int(m.group(1))))
+    except (OSError, subprocess.SubprocessError, ValueError):
+        pass
+    return -1
+
+
+def set_eq_sink_volume(pct: int) -> None:
+    """Set effect_input.bt_eq volume percentage (clamped 0..150)."""
+    clamped = max(0, min(150, int(pct)))
+    try:
+        subprocess.run(
+            ["pactl", "set-sink-volume", "effect_input.bt_eq", f"{clamped}%"],
+            capture_output=True,
+            text=True,
+            timeout=2,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        pass
 
 
 MAX_INDEX_BYTES = 2 * 1024 * 1024
@@ -194,8 +350,10 @@ def write_pipewire_eq_conf(aeq_filters: list[dict]) -> None:
     padded = list(aeq_filters)
     while len(padded) < 12:
         padded.append({"type": "PK", "freq": 1000.0, "q": 1.0, "gain": 0.0})
-    nodes_lines = []
-    node_names = []
+    nodes_lines = [
+        '                    { type = builtin name = eq_preamp label = linear control = { "Mult" = 1.0 "Add" = 0.0 } }'
+    ]
+    node_names = ["eq_preamp"]
     for idx, f in enumerate(padded, start=1):
         name = f"aeq_{idx}"
         node_names.append(name)
@@ -317,14 +475,16 @@ def apply_autoeq(rel_path: str, label: str = "", build_status_fn=None) -> dict:
     save_eq_state(state)
 
     if filters:
-        # Check if current 60-bt-eq.conf already has the exact same filter types in aeq_1..N
+        # Check if current 60-bt-eq.conf already has the exact same filter types in aeq_1..N and eq_preamp
         existing_types: list[str] = []
+        has_preamp = False
         if PIPEWIRE_EQ_CONF.exists():
             conf_txt = PIPEWIRE_EQ_CONF.read_text(encoding="utf-8")
             existing_types = re.findall(r"name = aeq_\d+ label = (bq_\w+)", conf_txt)
+            has_preamp = "name = eq_preamp" in conf_txt
         target_types = [FILTER_TYPE_MAP.get(f.get("type", "PK"), "bq_peaking") for f in filters]
 
-        if existing_types[:len(target_types)] != target_types:
+        if existing_types[:len(target_types)] != target_types or not has_preamp:
             write_pipewire_eq_conf(filters)
             subprocess.run(
                 ["systemctl", "--user", "restart", "pipewire"],
@@ -436,12 +596,37 @@ def apply_eq_live(state: dict, pw_nodes: list[dict] | None = None) -> tuple[bool
     gains = [round(state["bands"][i] - base_bands[i], 2) for i in range(10)] if state["enabled"] else ([0.0] * 10)
     pairs = [f'"eq_band_{i + 1}:Gain" {gains[i]}' for i in range(10)]
 
+    preamp_db = compute_auto_preamp_db(state)
+    state["preampDb"] = preamp_db
+
     conf_slots = len(aeq_filters)
+    has_preamp_node = False
     if PIPEWIRE_EQ_CONF.exists():
         try:
-            conf_slots = max(conf_slots, len(re.findall(r"name = aeq_\d+", PIPEWIRE_EQ_CONF.read_text(encoding="utf-8"))))
+            conf_text = PIPEWIRE_EQ_CONF.read_text(encoding="utf-8")
+            conf_slots = max(conf_slots, len(re.findall(r"name = aeq_\d+", conf_text)))
+            has_preamp_node = "name = eq_preamp" in conf_text
         except OSError:
             conf_slots = max(conf_slots, 0)
+    if state.get("enabled") and PIPEWIRE_EQ_CONF.exists() and not has_preamp_node:
+        write_pipewire_eq_conf(aeq_filters)
+        subprocess.run(
+            ["systemctl", "--user", "restart", "pipewire"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        for _ in range(16):
+            time.sleep(0.5)
+            new_id = find_eq_node_id()
+            if new_id:
+                node_id = new_id
+                break
+        has_preamp_node = True
+        conf_slots = max(conf_slots, 12)
+    if has_preamp_node:
+        pairs.append(f'"eq_preamp:Mult" {10.0 ** (preamp_db / 20.0):.6f}')
     for idx in range(1, conf_slots + 1):
         if idx <= len(aeq_filters):
             f = aeq_filters[idx - 1]
