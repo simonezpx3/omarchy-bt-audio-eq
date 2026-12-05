@@ -277,13 +277,13 @@ MAX_PROFILE_BYTES = 128 * 1024
 ALLOWED_AUTOEQ_HOST = "raw.githubusercontent.com"
 
 
-def _atomic_write_text(path: Path, content: str, mode: int = 0o600) -> None:
+def _atomic_write_bytes(path: Path, data: bytes, mode: int = 0o600) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
     try:
         os.fchmod(fd, mode)
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(content)
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
         os.replace(tmp_name, path)
     except Exception:
         try:
@@ -291,6 +291,10 @@ def _atomic_write_text(path: Path, content: str, mode: int = 0o600) -> None:
         except OSError:
             pass
         raise
+
+
+def _atomic_write_text(path: Path, content: str, mode: int = 0o600) -> None:
+    _atomic_write_bytes(path, content.encode("utf-8"), mode=mode)
 
 
 class _AllowlistedRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -471,13 +475,14 @@ def write_pipewire_eq_conf(aeq_filters: list[dict]) -> None:
     _atomic_write_text(PIPEWIRE_EQ_CONF, conf_text, mode=0o644)
 
 
-def _rollback_pipewire_eq_conf(prev_conf: str | None) -> None:
-    """Restore previous PipeWire EQ config (or remove it) and restart PipeWire."""
+def _rollback_pipewire_eq_conf(had_prev: bool, prev_conf: bytes | None) -> None:
+    """Restore previous PipeWire EQ config (or remove if none existed) and restart PipeWire."""
     try:
-        if prev_conf is None:
-            PIPEWIRE_EQ_CONF.unlink(missing_ok=True)
+        if had_prev:
+            if prev_conf is not None:
+                _atomic_write_bytes(PIPEWIRE_EQ_CONF, prev_conf, mode=0o644)
         else:
-            _atomic_write_text(PIPEWIRE_EQ_CONF, prev_conf, mode=0o644)
+            PIPEWIRE_EQ_CONF.unlink(missing_ok=True)
         subprocess.run(
             ["systemctl", "--user", "restart", "pipewire"],
             capture_output=True,
@@ -491,12 +496,13 @@ def _rollback_pipewire_eq_conf(prev_conf: str | None) -> None:
 
 def _apply_pipewire_eq_conf_and_restart(aeq_filters: list[dict], wait_for_bt: bool = False) -> tuple[bool, str]:
     """Write 60-bt-eq.conf, restart PipeWire, and rollback if restart fails."""
-    prev_conf: str | None = None
-    if PIPEWIRE_EQ_CONF.exists():
+    had_prev = PIPEWIRE_EQ_CONF.exists() or PIPEWIRE_EQ_CONF.is_symlink()
+    prev_conf: bytes | None = None
+    if had_prev:
         try:
-            prev_conf = PIPEWIRE_EQ_CONF.read_text(encoding="utf-8")
-        except OSError:
-            prev_conf = None
+            prev_conf = PIPEWIRE_EQ_CONF.read_bytes()
+        except OSError as exc:
+            return False, f"Cannot read existing PipeWire EQ config for backup: {exc}"
 
     write_pipewire_eq_conf(aeq_filters)
     try:
@@ -508,11 +514,11 @@ def _apply_pipewire_eq_conf_and_restart(aeq_filters: list[dict], wait_for_bt: bo
             check=False,
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
-        _rollback_pipewire_eq_conf(prev_conf)
+        _rollback_pipewire_eq_conf(had_prev, prev_conf)
         return False, f"PipeWire restart failed: {exc}"
 
     if res.returncode != 0:
-        _rollback_pipewire_eq_conf(prev_conf)
+        _rollback_pipewire_eq_conf(had_prev, prev_conf)
         detail = (res.stderr or res.stdout or "").strip() or f"exit {res.returncode}"
         return False, f"PipeWire restart failed: {detail}"
 
@@ -524,7 +530,7 @@ def _apply_pipewire_eq_conf_and_restart(aeq_filters: list[dict], wait_for_bt: bo
             return True, ""
 
     if not find_eq_node_id():
-        _rollback_pipewire_eq_conf(prev_conf)
+        _rollback_pipewire_eq_conf(had_prev, prev_conf)
         return False, "PipeWire EQ sink failed to start after restart; rolled back config"
     return True, ""
 
