@@ -278,6 +278,8 @@ ALLOWED_AUTOEQ_HOST = "raw.githubusercontent.com"
 
 
 def _atomic_write_bytes(path: Path, data: bytes, mode: int = 0o600) -> None:
+    if path.is_symlink():
+        raise OSError(f"Refusing to overwrite symlink: {path}")
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
     try:
@@ -496,7 +498,9 @@ def _rollback_pipewire_eq_conf(had_prev: bool, prev_conf: bytes | None) -> None:
 
 def _apply_pipewire_eq_conf_and_restart(aeq_filters: list[dict], wait_for_bt: bool = False) -> tuple[bool, str]:
     """Write 60-bt-eq.conf, restart PipeWire, and rollback if restart fails."""
-    had_prev = PIPEWIRE_EQ_CONF.exists() or PIPEWIRE_EQ_CONF.is_symlink()
+    if PIPEWIRE_EQ_CONF.is_symlink():
+        return False, "Refusing to overwrite symlinked PipeWire EQ config"
+    had_prev = PIPEWIRE_EQ_CONF.exists()
     prev_conf: bytes | None = None
     if had_prev:
         try:
@@ -504,7 +508,10 @@ def _apply_pipewire_eq_conf_and_restart(aeq_filters: list[dict], wait_for_bt: bo
         except OSError as exc:
             return False, f"Cannot read existing PipeWire EQ config for backup: {exc}"
 
-    write_pipewire_eq_conf(aeq_filters)
+    try:
+        write_pipewire_eq_conf(aeq_filters)
+    except OSError as exc:
+        return False, f"Failed to write PipeWire EQ config: {exc}"
     try:
         res = subprocess.run(
             ["systemctl", "--user", "restart", "pipewire"],
