@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """CLI entrypoint for BT & Audio EQ Omarchy plugin."""
 
+import copy
 import json
 import re
 import subprocess
@@ -87,32 +88,39 @@ def build_status(ok: bool = True, error: str = "") -> dict:
         with pipewire_eq_lock():
             eq_state = load_eq_state()
             if not bt_connected and eq_state.get("autoeqActive") and not eq_state.get("autoeqAutoPaused"):
-                overlay = _extract_overlay(eq_state.get("bands", [0.0] * 10), eq_state.get("autoeqBaseBands", [0.0] * 10))
-                eq_state["autoeqAutoPaused"] = True
-                eq_state["autoeqActive"] = False
-                eq_state["bands"] = overlay
-                live_ok, _ = apply_eq_live(eq_state, pw_nodes=pw_nodes)
+                candidate = copy.deepcopy(eq_state)
+                overlay = _extract_overlay(candidate.get("bands", [0.0] * 10), candidate.get("autoeqBaseBands", [0.0] * 10))
+                candidate["autoeqAutoPaused"] = True
+                candidate["autoeqActive"] = False
+                candidate["bands"] = overlay
+                live_ok, _ = apply_eq_live(candidate, pw_nodes=pw_nodes)
                 if live_ok:
+                    eq_state = candidate
                     save_eq_state(eq_state)
             elif bt_connected and eq_state.get("autoeqAutoPaused") and eq_state.get("autoeqFilters"):
-                overlay = _active_graphic_overlay(eq_state)
-                eq_state["autoeqAutoPaused"] = False
-                eq_state["autoeqActive"] = True
-                eq_state["bands"] = _combine_with_autoeq(overlay, eq_state.get("autoeqBaseBands", [0.0] * 10))
-                eq_state["autoeqBands"] = list(eq_state["bands"])
-                live_ok, _ = apply_eq_live(eq_state, pw_nodes=pw_nodes)
+                candidate = copy.deepcopy(eq_state)
+                overlay = _active_graphic_overlay(candidate)
+                candidate["autoeqAutoPaused"] = False
+                candidate["autoeqActive"] = True
+                candidate["bands"] = _combine_with_autoeq(overlay, candidate.get("autoeqBaseBands", [0.0] * 10))
+                candidate["autoeqBands"] = list(candidate["bands"])
+                live_ok, _ = apply_eq_live(candidate, pw_nodes=pw_nodes)
                 if live_ok:
+                    eq_state = candidate
                     save_eq_state(eq_state)
             elif bt_connected and eq_state.get("enabled"):
-                ds = subprocess.run(
-                    ["pactl", "get-default-sink"],
-                    capture_output=True,
-                    text=True,
-                    timeout=2,
-                    check=False,
-                )
-                if ds.returncode == 0 and ds.stdout.strip() != "effect_input.bt_eq" and find_eq_node_id(pw_nodes=pw_nodes):
-                    activate_eq_sink()
+                try:
+                    ds = subprocess.run(
+                        ["pactl", "get-default-sink"],
+                        capture_output=True,
+                        text=True,
+                        timeout=2,
+                        check=False,
+                    )
+                    if ds.returncode == 0 and ds.stdout.strip() != "effect_input.bt_eq" and find_eq_node_id(pw_nodes=pw_nodes):
+                        activate_eq_sink()
+                except (OSError, subprocess.SubprocessError):
+                    pass
 
             current_mode = "bt" if bt_connected else "system"
             if eq_state.get("enabled"):

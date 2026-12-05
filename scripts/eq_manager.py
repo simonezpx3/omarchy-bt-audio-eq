@@ -559,48 +559,60 @@ def apply_autoeq(rel_path: str, label: str = "", build_status_fn=None) -> dict:
     bands = list(fixed_bands)
     base_bands = list(fixed_bands) if filters else [0.0] * 10
 
+    lock_cm = _pipewire_eq_lock()
     try:
-        with _pipewire_eq_lock():
-            state = load_eq_state()
-            state["enabled"] = True
-            state["preset"] = "Flat"
-            state["autoeq"] = label.strip() or urllib.parse.unquote(model_enc)
-            state["autoeqActive"] = bool(filters)
-            state["autoeqFilters"] = filters
-            state["bands"] = bands
-            state["autoeqBands"] = list(bands)
-            state["autoeqBaseBands"] = base_bands
-            tx_info = None
-            if filters:
-                # Check if current 60-bt-eq.conf already has the exact same filter types in aeq_1..N and eq_preamp
-                existing_types: list[str] = []
-                has_preamp = False
-                if PIPEWIRE_EQ_CONF.is_symlink():
-                    return (build_status_fn or (lambda **kw: kw))(ok=False, error="Refusing to overwrite symlinked PipeWire EQ config")
-                if PIPEWIRE_EQ_CONF.exists():
-                    try:
-                        conf_txt = PIPEWIRE_EQ_CONF.read_text(encoding="utf-8")
-                    except OSError as exc:
-                        return (build_status_fn or (lambda **kw: kw))(ok=False, error=f"Cannot read existing PipeWire EQ config: {exc}")
-                    existing_types = re.findall(r"name = aeq_\d+ label = (bq_\w+)", conf_txt)
-                    has_preamp = "name = eq_preamp" in conf_txt
-                target_types = [FILTER_TYPE_MAP.get(f.get("type", "PK"), "bq_peaking") for f in filters]
-
-                if existing_types[:len(target_types)] != target_types or not has_preamp:
-                    restart_ok, restart_err, tx_info = _apply_pipewire_eq_conf_and_restart_tx(filters, wait_for_bt=True)
-                    if not restart_ok:
-                        return (build_status_fn or (lambda **kw: kw))(ok=False, error=restart_err)
-
-            ok, err = apply_eq_live(state)
-            if not ok:
-                if tx_info is not None:
-                    rb_ok, rb_err = _rollback_pipewire_eq_conf(*tx_info)
-                    err = _format_failure_with_rollback(err, rb_ok, rb_err)
-                return (build_status_fn or (lambda **kw: kw))(ok=False, error=err)
-            save_eq_state(state)
-            return (build_status_fn or (lambda **kw: kw))(ok=True, error="")
+        lock_cm.__enter__()
     except OSError as exc:
         return (build_status_fn or (lambda **kw: kw))(ok=False, error=f"Cannot acquire PipeWire EQ lock: {exc}")
+
+    try:
+        state = load_eq_state()
+        state["enabled"] = True
+        state["preset"] = "Flat"
+        state["autoeq"] = label.strip() or urllib.parse.unquote(model_enc)
+        state["autoeqActive"] = bool(filters)
+        state["autoeqFilters"] = filters
+        state["bands"] = bands
+        state["autoeqBands"] = list(bands)
+        state["autoeqBaseBands"] = base_bands
+        tx_info = None
+        if filters:
+            # Check if current 60-bt-eq.conf already has the exact same filter types in aeq_1..N and eq_preamp
+            existing_types: list[str] = []
+            has_preamp = False
+            if PIPEWIRE_EQ_CONF.is_symlink():
+                return (build_status_fn or (lambda **kw: kw))(ok=False, error="Refusing to overwrite symlinked PipeWire EQ config")
+            if PIPEWIRE_EQ_CONF.exists():
+                try:
+                    conf_txt = PIPEWIRE_EQ_CONF.read_text(encoding="utf-8")
+                except OSError as exc:
+                    return (build_status_fn or (lambda **kw: kw))(ok=False, error=f"Cannot read existing PipeWire EQ config: {exc}")
+                existing_types = re.findall(r"name = aeq_\d+ label = (bq_\w+)", conf_txt)
+                has_preamp = "name = eq_preamp" in conf_txt
+            target_types = [FILTER_TYPE_MAP.get(f.get("type", "PK"), "bq_peaking") for f in filters]
+
+            if existing_types[:len(target_types)] != target_types or not has_preamp:
+                restart_ok, restart_err, tx_info = _apply_pipewire_eq_conf_and_restart_tx(filters, wait_for_bt=True)
+                if not restart_ok:
+                    return (build_status_fn or (lambda **kw: kw))(ok=False, error=restart_err)
+
+        ok, err = apply_eq_live(state)
+        if not ok:
+            if tx_info is not None:
+                rb_ok, rb_err = _rollback_pipewire_eq_conf(*tx_info)
+                err = _format_failure_with_rollback(err, rb_ok, rb_err)
+            return (build_status_fn or (lambda **kw: kw))(ok=False, error=err)
+        try:
+            save_eq_state(state)
+        except OSError as exc:
+            base_err = f"Failed to save EQ state: {exc}"
+            if tx_info is not None:
+                rb_ok, rb_err = _rollback_pipewire_eq_conf(*tx_info)
+                base_err = _format_failure_with_rollback(base_err, rb_ok, rb_err)
+            return (build_status_fn or (lambda **kw: kw))(ok=False, error=base_err)
+        return (build_status_fn or (lambda **kw: kw))(ok=True, error="")
+    finally:
+        lock_cm.__exit__(None, None, None)
 
 
 def save_eq_state(state: dict) -> None:
@@ -676,21 +688,28 @@ def activate_eq_sink() -> None:
         ["pactl", "set-default-sink", "effect_input.bt_eq"],
         ["pactl", "set-sink-mute", "effect_input.bt_eq", "0"],
     ):
-        subprocess.run(
-            cmd,
-            capture_output=True,
-            text=True,
-            timeout=3,
-            check=False,
-        )
+        try:
+            subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                timeout=3,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            pass
 
 
 def apply_eq_live(state: dict, pw_nodes: list[dict] | None = None) -> tuple[bool, str]:
+    lock_cm = _pipewire_eq_lock()
     try:
-        with _pipewire_eq_lock():
-            return _apply_eq_live_locked(state, pw_nodes=pw_nodes)
+        lock_cm.__enter__()
     except OSError as exc:
         return False, f"Cannot acquire PipeWire EQ lock: {exc}"
+    try:
+        return _apply_eq_live_locked(state, pw_nodes=pw_nodes)
+    finally:
+        lock_cm.__exit__(None, None, None)
 
 
 def _apply_eq_live_locked(state: dict, pw_nodes: list[dict] | None = None) -> tuple[bool, str]:
@@ -722,8 +741,12 @@ def _apply_eq_live_locked(state: dict, pw_nodes: list[dict] | None = None) -> tu
         if not restart_ok:
             return False, restart_err
         new_id = find_eq_node_id()
-        if new_id:
-            node_id = new_id
+        if not new_id:
+            if tx_info is not None:
+                rb_ok, rb_err = _rollback_pipewire_eq_conf(*tx_info)
+                return False, _format_failure_with_rollback("BT EQ node not found after PipeWire restart", rb_ok, rb_err)
+            return False, "BT EQ node not found after PipeWire restart"
+        node_id = new_id
         has_preamp_node = True
         conf_slots = max(conf_slots, 12)
     if has_preamp_node:
@@ -738,13 +761,20 @@ def _apply_eq_live_locked(state: dict, pw_nodes: list[dict] | None = None) -> tu
         else:
             pairs.append(f'"aeq_{idx}:Gain" 0.0')
     param_str = f"{{ params = [ {' '.join(pairs)} ] }}"
-    res = subprocess.run(
-        ["pw-cli", "set-param", node_id, "Props", param_str],
-        capture_output=True,
-        text=True,
-        timeout=3,
-        check=False,
-    )
+    try:
+        res = subprocess.run(
+            ["pw-cli", "set-param", node_id, "Props", param_str],
+            capture_output=True,
+            text=True,
+            timeout=3,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        base_err = f"pw-cli set-param failed: {exc}"
+        if tx_info is not None:
+            rb_ok, rb_err = _rollback_pipewire_eq_conf(*tx_info)
+            return False, _format_failure_with_rollback(base_err, rb_ok, rb_err)
+        return False, base_err
     if res.returncode != 0:
         base_err = res.stderr.strip() or "pw-cli set-param failed"
         if tx_info is not None:
@@ -773,13 +803,16 @@ def _apply_eq_live_locked(state: dict, pw_nodes: list[dict] | None = None) -> tu
             except (OSError, subprocess.SubprocessError, ValueError):
                 target_sink = ""
         if target_sink:
-            subprocess.run(
-                ["pactl", "set-default-sink", target_sink],
-                capture_output=True,
-                text=True,
-                timeout=3,
-                check=False,
-            )
+            try:
+                subprocess.run(
+                    ["pactl", "set-default-sink", target_sink],
+                    capture_output=True,
+                    text=True,
+                    timeout=3,
+                    check=False,
+                )
+            except (OSError, subprocess.SubprocessError):
+                pass
     return True, ""
 
 
