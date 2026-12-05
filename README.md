@@ -38,7 +38,7 @@ omarchy plugin add https://github.com/simonezpx3/omarchy-bt-audio-eq.git --enabl
 
 - Omarchy 4 (Quattro / Quickshell)
 - `pipewire`, `wireplumber` (0.5+), `pipewire-pulse` (`pactl`), `pw-dump`, `pw-top`, `pw-metadata`, `pw-cli`
-- `python3` (standard library for core features; optional `python-numpy` for the live 32-band audio spectrum/wave overlay via local `parec @DEFAULT_MONITOR@` with zero network access)
+- `python3` (standard library only; optional `python-numpy` for faster FFT acceleration in the live 32-band audio spectrum/wave overlay via local `parec @DEFAULT_MONITOR@` with zero network access)
 - `systemd --user` (for applying WirePlumber/PipeWire config changes)
 
 ## Files & Network Behavior
