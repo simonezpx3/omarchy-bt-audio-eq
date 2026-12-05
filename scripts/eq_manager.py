@@ -86,6 +86,8 @@ AAC_MODE_RE = re.compile(r'(bluez5\.a2dp\.aac\.bitratemode\s*=\s*)(\d+)')
 
 from eq_preamp import _biquad_mag_db, compute_auto_preamp_db  # noqa: F401
 
+VOLUME_SCOPE_TARGET_SINK = "target_sink"
+
 
 def load_eq_state() -> dict:
     default = {
@@ -101,6 +103,7 @@ def load_eq_state() -> dict:
         "autoeqFilters": [],
         "preampEnabled": True,
         "preampDb": 0.0,
+        "volumeScope": VOLUME_SCOPE_TARGET_SINK,
         "lastAudioMode": "",
         "btVolume": -1,
         "systemVolume": -1,
@@ -116,6 +119,7 @@ def load_eq_state() -> dict:
         for lst in (bands, custom, autoeq_b, autoeq_base):
             while len(lst) < 10:
                 lst.append(0.0)
+        has_target_scope = data.get("volumeScope") == VOLUME_SCOPE_TARGET_SINK
         state = {
             "enabled": bool(data.get("enabled", False)),
             "preset": str(data.get("preset", "Custom")),
@@ -128,9 +132,10 @@ def load_eq_state() -> dict:
             "autoeqBaseBands": autoeq_base,
             "autoeqFilters": list(data.get("autoeqFilters", [])),
             "preampEnabled": bool(data.get("preampEnabled", True)),
-            "lastAudioMode": str(data.get("lastAudioMode", "")),
-            "btVolume": int(data.get("btVolume", -1)),
-            "systemVolume": int(data.get("systemVolume", -1)),
+            "volumeScope": VOLUME_SCOPE_TARGET_SINK,
+            "lastAudioMode": str(data.get("lastAudioMode", "")) if has_target_scope else "",
+            "btVolume": int(data.get("btVolume", -1)) if has_target_scope else -1,
+            "systemVolume": int(data.get("systemVolume", -1)) if has_target_scope else -1,
         }
         state["preampDb"] = compute_auto_preamp_db(state)
         return state
