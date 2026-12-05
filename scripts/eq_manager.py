@@ -11,6 +11,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from contextlib import contextmanager
 from pathlib import Path
 
 CONF_PATH = Path.home() / ".config/wireplumber/wireplumber.conf.d/50-bluez-ldac.conf"
@@ -77,116 +78,7 @@ EQ_PRESETS = {
 QUALITY_RE = re.compile(r'(bluez5\.a2dp\.ldac\.quality\s*=\s*")([^"]+)(")')
 AAC_MODE_RE = re.compile(r'(bluez5\.a2dp\.aac\.bitratemode\s*=\s*)(\d+)')
 
-
-
-def _biquad_mag_db(
-    ftype: str,
-    f0: float,
-    q: float,
-    gain_db: float,
-    freqs: list[float],
-    fs: float = 48000.0,
-) -> list[float]:
-    """Compute biquad magnitude response in dB across `freqs` (RBJ cookbook)."""
-    if abs(gain_db) < 1e-4 or f0 <= 0.0 or f0 >= fs / 2.0:
-        return [0.0] * len(freqs)
-
-    A = 10.0 ** (gain_db / 40.0)
-    w0 = 2.0 * math.pi * f0 / fs
-    cos_w0 = math.cos(w0)
-    sin_w0 = math.sin(w0)
-    q_safe = max(0.1, q)
-
-    ft = ftype.upper()
-    if ft in ("LSC", "BQ_LOWSHELF"):
-        alpha = sin_w0 / 2.0 * math.sqrt(max(1e-6, (A + 1.0 / A) * (1.0 / q_safe - 1.0) + 2.0))
-        two_sqrt_a_alpha = 2.0 * math.sqrt(A) * alpha
-        b0 = A * ((A + 1.0) - (A - 1.0) * cos_w0 + two_sqrt_a_alpha)
-        b1 = 2.0 * A * ((A - 1.0) - (A + 1.0) * cos_w0)
-        b2 = A * ((A + 1.0) - (A - 1.0) * cos_w0 - two_sqrt_a_alpha)
-        a0 = (A + 1.0) + (A - 1.0) * cos_w0 + two_sqrt_a_alpha
-        a1 = -2.0 * ((A - 1.0) + (A + 1.0) * cos_w0)
-        a2 = (A + 1.0) + (A - 1.0) * cos_w0 - two_sqrt_a_alpha
-    elif ft in ("HSC", "BQ_HIGHSHELF"):
-        alpha = sin_w0 / 2.0 * math.sqrt(max(1e-6, (A + 1.0 / A) * (1.0 / q_safe - 1.0) + 2.0))
-        two_sqrt_a_alpha = 2.0 * math.sqrt(A) * alpha
-        b0 = A * ((A + 1.0) + (A - 1.0) * cos_w0 + two_sqrt_a_alpha)
-        b1 = -2.0 * A * ((A - 1.0) + (A + 1.0) * cos_w0)
-        b2 = A * ((A + 1.0) + (A - 1.0) * cos_w0 - two_sqrt_a_alpha)
-        a0 = (A + 1.0) - (A - 1.0) * cos_w0 + two_sqrt_a_alpha
-        a1 = 2.0 * ((A - 1.0) - (A + 1.0) * cos_w0)
-        a2 = (A + 1.0) - (A - 1.0) * cos_w0 - two_sqrt_a_alpha
-    else:  # PK / bq_peaking
-        alpha = sin_w0 / (2.0 * q_safe)
-        b0 = 1.0 + alpha * A
-        b1 = -2.0 * cos_w0
-        b2 = 1.0 - alpha * A
-        a0 = 1.0 + alpha / A
-        a1 = -2.0 * cos_w0
-        a2 = 1.0 - alpha / A
-
-    bsum2 = (b0 + b1 + b2) ** 2
-    asum2 = (a0 + a1 + a2) ** 2
-    bmid = 4.0 * (b0 * b1 + 4.0 * b0 * b2 + b1 * b2)
-    amid = 4.0 * (a0 * a1 + 4.0 * a0 * a2 + a1 * a2)
-    bprod = 16.0 * b0 * b2
-    aprod = 16.0 * a0 * a2
-
-    out: list[float] = []
-    for f in freqs:
-        phi = math.sin(math.pi * f / fs) ** 2
-        num = bsum2 - bmid * phi + bprod * (phi * phi)
-        den = asum2 - amid * phi + aprod * (phi * phi)
-        out.append(10.0 * math.log10(max(1e-12, num / max(1e-12, den))))
-    return out
-
-
-_ISO_BAND_SPECS = [
-    ("LSC", 31.0, 0.707),
-    ("PK", 62.0, 1.4),
-    ("PK", 125.0, 1.4),
-    ("PK", 250.0, 1.4),
-    ("PK", 500.0, 1.4),
-    ("PK", 1000.0, 1.4),
-    ("PK", 2000.0, 1.4),
-    ("PK", 4000.0, 1.4),
-    ("PK", 8000.0, 1.4),
-    ("HSC", 16000.0, 0.707),
-]
-
-
-def compute_auto_preamp_db(state: dict) -> float:
-    """Return negative headroom dB from the composite 20 Hz - 20 kHz EQ curve peak."""
-    if not state.get("enabled") or not state.get("preampEnabled", True):
-        return 0.0
-
-    freqs = [20.0 * (1000.0 ** (i / 63.0)) for i in range(64)]
-    total_db = [0.0] * len(freqs)
-
-    aeq_on = bool(state.get("autoeqActive"))
-    if aeq_on:
-        for f in state.get("autoeqFilters", []):
-            mags = _biquad_mag_db(
-                str(f.get("type", "PK")),
-                float(f.get("freq", 1000.0)),
-                float(f.get("q", 1.0)),
-                float(f.get("gain", 0.0)),
-                freqs,
-            )
-            for i in range(len(freqs)):
-                total_db[i] += mags[i]
-
-    bands = state.get("bands", [0.0] * 10)
-    base_bands = state.get("autoeqBaseBands", [0.0] * 10) if aeq_on else [0.0] * 10
-    for idx, (ftype, freq, q_val) in enumerate(_ISO_BAND_SPECS):
-        g = float(bands[idx]) - float(base_bands[idx]) if idx < len(bands) else 0.0
-        if abs(g) >= 1e-4:
-            mags = _biquad_mag_db(ftype, freq, q_val, g, freqs)
-            for i in range(len(freqs)):
-                total_db[i] += mags[i]
-
-    peak_db = min(15.0, max(0.0, max(total_db)))
-    return round(-peak_db, 2)
+from eq_preamp import _biquad_mag_db, compute_auto_preamp_db  # noqa: F401
 
 
 def load_eq_state() -> dict:
@@ -527,67 +419,89 @@ def _format_failure_with_rollback(base_err: str, rb_ok: bool, rb_err: str) -> st
     return f"{base_err}; {rb_err}"
 
 
-def _apply_pipewire_eq_conf_and_restart(aeq_filters: list[dict], wait_for_bt: bool = False) -> tuple[bool, str]:
-    """Write 60-bt-eq.conf under an exclusive file lock, restart PipeWire, and rollback if restart fails."""
-    if PIPEWIRE_EQ_LOCK.is_symlink():
-        return False, "Refusing to use symlinked PipeWire EQ lock file"
-    try:
+_EQ_LOCK_DEPTH = 0
+_EQ_LOCK_FH = None
+
+
+@contextmanager
+def _pipewire_eq_lock():
+    """Reentrant exclusive flock across PipeWire EQ config, state, and live updates."""
+    global _EQ_LOCK_DEPTH, _EQ_LOCK_FH
+    if _EQ_LOCK_DEPTH == 0:
+        if PIPEWIRE_EQ_LOCK.is_symlink():
+            raise OSError("Refusing to use symlinked PipeWire EQ lock file")
         PIPEWIRE_EQ_LOCK.parent.mkdir(parents=True, exist_ok=True)
         lock_fh = PIPEWIRE_EQ_LOCK.open("a+", encoding="utf-8")
-    except OSError as exc:
-        return False, f"Cannot open PipeWire EQ lock file: {exc}"
-
+        try:
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+        except Exception:
+            lock_fh.close()
+            raise
+        _EQ_LOCK_FH = lock_fh
+    _EQ_LOCK_DEPTH += 1
     try:
-        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
-        if PIPEWIRE_EQ_CONF.is_symlink():
-            return False, "Refusing to overwrite symlinked PipeWire EQ config"
-        had_prev = PIPEWIRE_EQ_CONF.exists()
-        prev_conf: bytes | None = None
-        if had_prev:
-            try:
-                prev_conf = PIPEWIRE_EQ_CONF.read_bytes()
-            except OSError as exc:
-                return False, f"Cannot read existing PipeWire EQ config for backup: {exc}"
-
-        try:
-            written_bytes = write_pipewire_eq_conf(aeq_filters)
-        except OSError as exc:
-            return False, f"Failed to write PipeWire EQ config: {exc}"
-
-        try:
-            res = subprocess.run(
-                ["systemctl", "--user", "restart", "pipewire"],
-                capture_output=True,
-                text=True,
-                timeout=10,
-                check=False,
-            )
-        except (OSError, subprocess.TimeoutExpired) as exc:
-            rb_ok, rb_err = _rollback_pipewire_eq_conf(had_prev, prev_conf, written_bytes)
-            return False, _format_failure_with_rollback(f"PipeWire restart failed: {exc}", rb_ok, rb_err)
-
-        if res.returncode != 0:
-            rb_ok, rb_err = _rollback_pipewire_eq_conf(had_prev, prev_conf, written_bytes)
-            detail = (res.stderr or res.stdout or "").strip() or f"exit {res.returncode}"
-            return False, _format_failure_with_rollback(f"PipeWire restart failed: {detail}", rb_ok, rb_err)
-
-        for _ in range(16):
-            time.sleep(0.5)
-            eq_ready = bool(find_eq_node_id())
-            bt_ready = True if not wait_for_bt else bool(find_bt_sink_name())
-            if eq_ready and bt_ready:
-                return True, ""
-
-        if not find_eq_node_id():
-            rb_ok, rb_err = _rollback_pipewire_eq_conf(had_prev, prev_conf, written_bytes)
-            return False, _format_failure_with_rollback("PipeWire EQ sink failed to start after restart", rb_ok, rb_err)
-        return True, ""
+        yield
     finally:
-        try:
-            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
-        except OSError:
-            pass
-        lock_fh.close()
+        _EQ_LOCK_DEPTH -= 1
+        if _EQ_LOCK_DEPTH == 0 and _EQ_LOCK_FH is not None:
+            fh = _EQ_LOCK_FH
+            _EQ_LOCK_FH = None
+            try:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                pass
+            fh.close()
+
+
+def _apply_pipewire_eq_conf_and_restart(aeq_filters: list[dict], wait_for_bt: bool = False) -> tuple[bool, str]:
+    """Write 60-bt-eq.conf under an exclusive file lock, restart PipeWire, and rollback if restart fails."""
+    try:
+        with _pipewire_eq_lock():
+            if PIPEWIRE_EQ_CONF.is_symlink():
+                return False, "Refusing to overwrite symlinked PipeWire EQ config"
+            had_prev = PIPEWIRE_EQ_CONF.exists()
+            prev_conf: bytes | None = None
+            if had_prev:
+                try:
+                    prev_conf = PIPEWIRE_EQ_CONF.read_bytes()
+                except OSError as exc:
+                    return False, f"Cannot read existing PipeWire EQ config for backup: {exc}"
+
+            try:
+                written_bytes = write_pipewire_eq_conf(aeq_filters)
+            except OSError as exc:
+                return False, f"Failed to write PipeWire EQ config: {exc}"
+
+            try:
+                res = subprocess.run(
+                    ["systemctl", "--user", "restart", "pipewire"],
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                    check=False,
+                )
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                rb_ok, rb_err = _rollback_pipewire_eq_conf(had_prev, prev_conf, written_bytes)
+                return False, _format_failure_with_rollback(f"PipeWire restart failed: {exc}", rb_ok, rb_err)
+
+            if res.returncode != 0:
+                rb_ok, rb_err = _rollback_pipewire_eq_conf(had_prev, prev_conf, written_bytes)
+                detail = (res.stderr or res.stdout or "").strip() or f"exit {res.returncode}"
+                return False, _format_failure_with_rollback(f"PipeWire restart failed: {detail}", rb_ok, rb_err)
+
+            for _ in range(16):
+                time.sleep(0.5)
+                eq_ready = bool(find_eq_node_id())
+                bt_ready = True if not wait_for_bt else bool(find_bt_sink_name())
+                if eq_ready and bt_ready:
+                    return True, ""
+
+            if not find_eq_node_id():
+                rb_ok, rb_err = _rollback_pipewire_eq_conf(had_prev, prev_conf, written_bytes)
+                return False, _format_failure_with_rollback("PipeWire EQ sink failed to start after restart", rb_ok, rb_err)
+            return True, ""
+    except OSError as exc:
+        return False, f"Cannot acquire PipeWire EQ lock: {exc}"
 
 
 def apply_autoeq(rel_path: str, label: str = "", build_status_fn=None) -> dict:
@@ -634,33 +548,42 @@ def apply_autoeq(rel_path: str, label: str = "", build_status_fn=None) -> dict:
     bands = list(fixed_bands)
     base_bands = list(fixed_bands) if filters else [0.0] * 10
 
-    state = load_eq_state()
-    state["enabled"] = True
-    state["preset"] = "Flat"
-    state["autoeq"] = label.strip() or urllib.parse.unquote(model_enc)
-    state["autoeqActive"] = bool(filters)
-    state["autoeqFilters"] = filters
-    state["bands"] = bands
-    state["autoeqBands"] = list(bands)
-    state["autoeqBaseBands"] = base_bands
-    if filters:
-        # Check if current 60-bt-eq.conf already has the exact same filter types in aeq_1..N and eq_preamp
-        existing_types: list[str] = []
-        has_preamp = False
-        if PIPEWIRE_EQ_CONF.exists():
-            conf_txt = PIPEWIRE_EQ_CONF.read_text(encoding="utf-8")
-            existing_types = re.findall(r"name = aeq_\d+ label = (bq_\w+)", conf_txt)
-            has_preamp = "name = eq_preamp" in conf_txt
-        target_types = [FILTER_TYPE_MAP.get(f.get("type", "PK"), "bq_peaking") for f in filters]
+    try:
+        with _pipewire_eq_lock():
+            state = load_eq_state()
+            state["enabled"] = True
+            state["preset"] = "Flat"
+            state["autoeq"] = label.strip() or urllib.parse.unquote(model_enc)
+            state["autoeqActive"] = bool(filters)
+            state["autoeqFilters"] = filters
+            state["bands"] = bands
+            state["autoeqBands"] = list(bands)
+            state["autoeqBaseBands"] = base_bands
+            if filters:
+                # Check if current 60-bt-eq.conf already has the exact same filter types in aeq_1..N and eq_preamp
+                existing_types: list[str] = []
+                has_preamp = False
+                if PIPEWIRE_EQ_CONF.is_symlink():
+                    return (build_status_fn or (lambda **kw: kw))(ok=False, error="Refusing to overwrite symlinked PipeWire EQ config")
+                if PIPEWIRE_EQ_CONF.exists():
+                    try:
+                        conf_txt = PIPEWIRE_EQ_CONF.read_text(encoding="utf-8")
+                    except OSError as exc:
+                        return (build_status_fn or (lambda **kw: kw))(ok=False, error=f"Cannot read existing PipeWire EQ config: {exc}")
+                    existing_types = re.findall(r"name = aeq_\d+ label = (bq_\w+)", conf_txt)
+                    has_preamp = "name = eq_preamp" in conf_txt
+                target_types = [FILTER_TYPE_MAP.get(f.get("type", "PK"), "bq_peaking") for f in filters]
 
-        if existing_types[:len(target_types)] != target_types or not has_preamp:
-            restart_ok, restart_err = _apply_pipewire_eq_conf_and_restart(filters, wait_for_bt=True)
-            if not restart_ok:
-                return (build_status_fn or (lambda **kw: kw))(ok=False, error=restart_err)
+                if existing_types[:len(target_types)] != target_types or not has_preamp:
+                    restart_ok, restart_err = _apply_pipewire_eq_conf_and_restart(filters, wait_for_bt=True)
+                    if not restart_ok:
+                        return (build_status_fn or (lambda **kw: kw))(ok=False, error=restart_err)
 
-    save_eq_state(state)
-    ok, err = apply_eq_live(state)
-    return (build_status_fn or (lambda **kw: kw))(ok=ok, error=err)
+            save_eq_state(state)
+            ok, err = apply_eq_live(state)
+            return (build_status_fn or (lambda **kw: kw))(ok=ok, error=err)
+    except OSError as exc:
+        return (build_status_fn or (lambda **kw: kw))(ok=False, error=f"Cannot acquire PipeWire EQ lock: {exc}")
 
 
 def save_eq_state(state: dict) -> None:
@@ -746,6 +669,14 @@ def activate_eq_sink() -> None:
 
 
 def apply_eq_live(state: dict, pw_nodes: list[dict] | None = None) -> tuple[bool, str]:
+    try:
+        with _pipewire_eq_lock():
+            return _apply_eq_live_locked(state, pw_nodes=pw_nodes)
+    except OSError as exc:
+        return False, f"Cannot acquire PipeWire EQ lock: {exc}"
+
+
+def _apply_eq_live_locked(state: dict, pw_nodes: list[dict] | None = None) -> tuple[bool, str]:
     node_id = find_eq_node_id(pw_nodes=pw_nodes)
     if not node_id:
         return False, "BT EQ node not found in PipeWire"
