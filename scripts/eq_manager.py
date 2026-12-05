@@ -27,6 +27,13 @@ FILTER_TYPE_MAP = {
     "LSC": "bq_lowshelf",
     "HSC": "bq_highshelf",
 }
+MAX_AUTOEQ_FILTERS = 32
+MIN_FILTER_FREQ = 10.0
+MAX_FILTER_FREQ = 24000.0
+MIN_FILTER_Q = 0.1
+MAX_FILTER_Q = 30.0
+MIN_FILTER_GAIN = -15.0
+MAX_FILTER_GAIN = 15.0
 
 VALID_MODES = {
     "hq": "HQ",
@@ -286,12 +293,24 @@ def _atomic_write_text(path: Path, content: str, mode: int = 0o600) -> None:
         raise
 
 
+class _AllowlistedRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Reject redirects outside the AutoEq HTTPS host before following them."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        target = urllib.parse.urljoin(req.full_url, newurl)
+        parsed = urllib.parse.urlparse(target)
+        if parsed.scheme != "https" or parsed.netloc != ALLOWED_AUTOEQ_HOST:
+            raise ValueError("Disallowed AutoEq redirect")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
 def _fetch_bounded_text(url: str, max_bytes: int) -> str:
     parsed = urllib.parse.urlparse(url)
     if parsed.scheme != "https" or parsed.netloc != ALLOWED_AUTOEQ_HOST:
         raise ValueError("Disallowed AutoEq URL")
     req = urllib.request.Request(url, headers={"User-Agent": "simonez-btquality/1.0"})
-    with urllib.request.urlopen(req, timeout=10) as resp:
+    opener = urllib.request.build_opener(_AllowlistedRedirectHandler())
+    with opener.open(req, timeout=10) as resp:
         final_parsed = urllib.parse.urlparse(resp.geturl())
         if final_parsed.scheme != "https" or final_parsed.netloc != ALLOWED_AUTOEQ_HOST:
             raise ValueError("Disallowed AutoEq redirect")
@@ -299,6 +318,38 @@ def _fetch_bounded_text(url: str, max_bytes: int) -> str:
     if len(raw) > max_bytes:
         raise ValueError("AutoEq response exceeded byte limit")
     return raw.decode("utf-8", errors="replace")
+
+
+def _sanitize_autoeq_filters(raw_filters: list[dict]) -> list[dict]:
+    """Validate and bound AutoEq biquad filters before writing PipeWire config."""
+    sanitized: list[dict] = []
+    for f in raw_filters:
+        if len(sanitized) >= MAX_AUTOEQ_FILTERS:
+            break
+        if not isinstance(f, dict):
+            continue
+        ftype = f.get("type", "PK")
+        if ftype not in FILTER_TYPE_MAP:
+            continue
+        try:
+            freq = float(f.get("freq", 0.0))
+            q_val = float(f.get("q", 0.0))
+            gain = float(f.get("gain", 0.0))
+        except (TypeError, ValueError):
+            continue
+        if not (math.isfinite(freq) and math.isfinite(q_val) and math.isfinite(gain)):
+            continue
+        if not (MIN_FILTER_FREQ <= freq <= MAX_FILTER_FREQ):
+            continue
+        if not (MIN_FILTER_Q <= q_val <= MAX_FILTER_Q):
+            continue
+        sanitized.append({
+            "type": ftype,
+            "freq": round(freq, 3),
+            "gain": round(max(MIN_FILTER_GAIN, min(MAX_FILTER_GAIN, gain)), 2),
+            "q": round(q_val, 4),
+        })
+    return sanitized
 
 
 def ensure_autoeq_index() -> list[dict]:
@@ -347,7 +398,7 @@ def search_autoeq(query: str, limit: int = 12) -> dict:
 
 
 def write_pipewire_eq_conf(aeq_filters: list[dict]) -> None:
-    padded = list(aeq_filters)
+    padded = _sanitize_autoeq_filters(aeq_filters)
     while len(padded) < 12:
         padded.append({"type": "PK", "freq": 1000.0, "q": 1.0, "gain": 0.0})
     nodes_lines = [
@@ -420,6 +471,64 @@ def write_pipewire_eq_conf(aeq_filters: list[dict]) -> None:
     _atomic_write_text(PIPEWIRE_EQ_CONF, conf_text, mode=0o644)
 
 
+def _rollback_pipewire_eq_conf(prev_conf: str | None) -> None:
+    """Restore previous PipeWire EQ config (or remove it) and restart PipeWire."""
+    try:
+        if prev_conf is None:
+            PIPEWIRE_EQ_CONF.unlink(missing_ok=True)
+        else:
+            _atomic_write_text(PIPEWIRE_EQ_CONF, prev_conf, mode=0o644)
+        subprocess.run(
+            ["systemctl", "--user", "restart", "pipewire"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+
+
+def _apply_pipewire_eq_conf_and_restart(aeq_filters: list[dict], wait_for_bt: bool = False) -> tuple[bool, str]:
+    """Write 60-bt-eq.conf, restart PipeWire, and rollback if restart fails."""
+    prev_conf: str | None = None
+    if PIPEWIRE_EQ_CONF.exists():
+        try:
+            prev_conf = PIPEWIRE_EQ_CONF.read_text(encoding="utf-8")
+        except OSError:
+            prev_conf = None
+
+    write_pipewire_eq_conf(aeq_filters)
+    try:
+        res = subprocess.run(
+            ["systemctl", "--user", "restart", "pipewire"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        _rollback_pipewire_eq_conf(prev_conf)
+        return False, f"PipeWire restart failed: {exc}"
+
+    if res.returncode != 0:
+        _rollback_pipewire_eq_conf(prev_conf)
+        detail = (res.stderr or res.stdout or "").strip() or f"exit {res.returncode}"
+        return False, f"PipeWire restart failed: {detail}"
+
+    for _ in range(16):
+        time.sleep(0.5)
+        eq_ready = bool(find_eq_node_id())
+        bt_ready = True if not wait_for_bt else bool(find_bt_sink_name())
+        if eq_ready and bt_ready:
+            return True, ""
+
+    if not find_eq_node_id():
+        _rollback_pipewire_eq_conf(prev_conf)
+        return False, "PipeWire EQ sink failed to start after restart; rolled back config"
+    return True, ""
+
+
 def apply_autoeq(rel_path: str, label: str = "", build_status_fn=None) -> dict:
     raw_path = rel_path.strip()
     if not raw_path or ".." in raw_path or "\\" in raw_path or "://" in raw_path or raw_path.startswith("/"):
@@ -432,19 +541,20 @@ def apply_autoeq(rel_path: str, label: str = "", build_status_fn=None) -> dict:
     param_url = f"{AUTOEQ_RESULTS_BASE}{clean_path}/{model_enc}%20ParametricEQ.txt"
     fixed_url = f"{AUTOEQ_RESULTS_BASE}{clean_path}/{model_enc}%20FixedBandEQ.txt"
 
-    filters: list[dict] = []
+    raw_filters: list[dict] = []
     bands = [0.0] * 10
     try:
         text = _fetch_bounded_text(param_url, MAX_PROFILE_BYTES)
         for m in AUTOEQ_PARAM_RE.finditer(text):
-            filters.append({
+            raw_filters.append({
                 "type": m.group(1),
                 "freq": float(m.group(2)),
-                "gain": round(max(-15.0, min(15.0, float(m.group(3)))), 2),
+                "gain": float(m.group(3)),
                 "q": float(m.group(4)),
             })
     except (OSError, urllib.error.URLError, ValueError):
-        filters = []
+        raw_filters = []
+    filters = _sanitize_autoeq_filters(raw_filters)
 
     fixed_bands = [0.0] * 10
     try:
@@ -472,8 +582,6 @@ def apply_autoeq(rel_path: str, label: str = "", build_status_fn=None) -> dict:
     state["bands"] = bands
     state["autoeqBands"] = list(bands)
     state["autoeqBaseBands"] = base_bands
-    save_eq_state(state)
-
     if filters:
         # Check if current 60-bt-eq.conf already has the exact same filter types in aeq_1..N and eq_preamp
         existing_types: list[str] = []
@@ -485,20 +593,11 @@ def apply_autoeq(rel_path: str, label: str = "", build_status_fn=None) -> dict:
         target_types = [FILTER_TYPE_MAP.get(f.get("type", "PK"), "bq_peaking") for f in filters]
 
         if existing_types[:len(target_types)] != target_types or not has_preamp:
-            write_pipewire_eq_conf(filters)
-            subprocess.run(
-                ["systemctl", "--user", "restart", "pipewire"],
-                capture_output=True,
-                text=True,
-                timeout=10,
-                check=False,
-            )
-            # Wait for both effect_input.bt_eq and bluez_output to come back
-            for _ in range(16):
-                time.sleep(0.5)
-                if find_eq_node_id() and find_bt_sink_name():
-                    break
+            restart_ok, restart_err = _apply_pipewire_eq_conf_and_restart(filters, wait_for_bt=True)
+            if not restart_ok:
+                return (build_status_fn or (lambda **kw: kw))(ok=False, error=restart_err)
 
+    save_eq_state(state)
     ok, err = apply_eq_live(state)
     return (build_status_fn or (lambda **kw: kw))(ok=ok, error=err)
 
@@ -609,20 +708,12 @@ def apply_eq_live(state: dict, pw_nodes: list[dict] | None = None) -> tuple[bool
         except OSError:
             conf_slots = max(conf_slots, 0)
     if state.get("enabled") and PIPEWIRE_EQ_CONF.exists() and not has_preamp_node:
-        write_pipewire_eq_conf(aeq_filters)
-        subprocess.run(
-            ["systemctl", "--user", "restart", "pipewire"],
-            capture_output=True,
-            text=True,
-            timeout=10,
-            check=False,
-        )
-        for _ in range(16):
-            time.sleep(0.5)
-            new_id = find_eq_node_id()
-            if new_id:
-                node_id = new_id
-                break
+        restart_ok, restart_err = _apply_pipewire_eq_conf_and_restart(aeq_filters, wait_for_bt=False)
+        if not restart_ok:
+            return False, restart_err
+        new_id = find_eq_node_id()
+        if new_id:
+            node_id = new_id
         has_preamp_node = True
         conf_slots = max(conf_slots, 12)
     if has_preamp_node:
