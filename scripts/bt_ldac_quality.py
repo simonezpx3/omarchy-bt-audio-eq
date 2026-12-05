@@ -34,12 +34,14 @@ from eq_manager import (
     activate_eq_sink,
     commit_eq_update,
     find_eq_node_id,
-    get_eq_sink_volume,
+    find_target_output_sink,
+    get_sink_volume,
     load_eq_state,
     pipewire_eq_lock,
     save_eq_state,
     search_autoeq,
     set_eq_sink_volume,
+    set_sink_volume,
     write_pipewire_eq_conf,  # noqa: F401
 )
 from eq_manager import (
@@ -130,15 +132,17 @@ def build_status(ok: bool = True, error: str = "") -> dict:
                     pass
 
             current_mode = "bt" if bt_connected else "system"
-            if eq_state.get("enabled"):
+            target_sink = find_target_output_sink(bt_connected, pw_nodes=pw_nodes) if eq_state.get("enabled") else ""
+            if eq_state.get("enabled") and target_sink:
                 prev_mode = eq_state.get("lastAudioMode", "")
-                cur_vol = get_eq_sink_volume()
+                cur_vol = get_sink_volume(target_sink)
                 if prev_mode and prev_mode != current_mode:
+                    set_eq_sink_volume(100)
                     if cur_vol >= 0:
                         eq_state[f"{prev_mode}Volume"] = cur_vol
                     target_vol = int(eq_state.get(f"{current_mode}Volume", -1))
                     if target_vol >= 0:
-                        set_eq_sink_volume(target_vol)
+                        set_sink_volume(target_vol, target_sink)
                     eq_state["lastAudioMode"] = current_mode
                     try:
                         save_eq_state(eq_state)

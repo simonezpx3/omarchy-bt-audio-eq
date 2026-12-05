@@ -138,11 +138,13 @@ def load_eq_state() -> dict:
         return default
 
 
-def get_eq_sink_volume() -> int:
-    """Return current volume percentage (0..150) of effect_input.bt_eq, or -1."""
+def get_sink_volume(sink_name: str = "effect_input.bt_eq") -> int:
+    """Return current volume percentage (0..150) of a PipeWire/Pulse sink, or -1."""
+    if not sink_name:
+        return -1
     try:
         res = subprocess.run(
-            ["pactl", "get-sink-volume", "effect_input.bt_eq"],
+            ["pactl", "get-sink-volume", sink_name],
             capture_output=True,
             text=True,
             timeout=2,
@@ -157,12 +159,14 @@ def get_eq_sink_volume() -> int:
     return -1
 
 
-def set_eq_sink_volume(pct: int) -> None:
-    """Set effect_input.bt_eq volume percentage (clamped 0..150)."""
+def set_sink_volume(pct: int, sink_name: str = "effect_input.bt_eq") -> None:
+    """Set PipeWire/Pulse sink volume percentage (clamped 0..150)."""
+    if not sink_name:
+        return
     clamped = max(0, min(150, int(pct)))
     try:
         subprocess.run(
-            ["pactl", "set-sink-volume", "effect_input.bt_eq", f"{clamped}%"],
+            ["pactl", "set-sink-volume", sink_name, f"{clamped}%"],
             capture_output=True,
             text=True,
             timeout=2,
@@ -170,6 +174,43 @@ def set_eq_sink_volume(pct: int) -> None:
         )
     except (OSError, subprocess.SubprocessError):
         pass
+
+
+def get_eq_sink_volume() -> int:
+    return get_sink_volume("effect_input.bt_eq")
+
+
+def set_eq_sink_volume(pct: int) -> None:
+    set_sink_volume(pct, "effect_input.bt_eq")
+
+
+def find_target_output_sink(bt_connected: bool, pw_nodes: list[dict] | None = None) -> str:
+    """Return the active physical/BT target sink name for volume memory."""
+    if bt_connected:
+        return find_bt_sink_name()
+    nodes = _load_pw_dump() if pw_nodes is None else pw_nodes
+    for node in nodes:
+        props = node.get("info", {}).get("props", {})
+        if props.get("media.class") != "Audio/Sink":
+            continue
+        name = str(props.get("node.name") or "")
+        if name and name != "effect_input.bt_eq" and not name.startswith("bluez_output."):
+            return name
+    try:
+        res = subprocess.run(
+            ["pactl", "list", "short", "sinks"],
+            capture_output=True,
+            text=True,
+            timeout=3,
+            check=False,
+        )
+        for line in res.stdout.splitlines():
+            parts = line.split("\t")
+            if len(parts) >= 2 and parts[1] != "effect_input.bt_eq" and not parts[1].startswith("bluez_output."):
+                return parts[1]
+    except (OSError, subprocess.SubprocessError, ValueError):
+        pass
+    return ""
 
 
 def write_pipewire_eq_conf(aeq_filters: list[dict]) -> bytes:
@@ -557,10 +598,11 @@ def _active_graphic_overlay(state: dict) -> list[float]:
 
 
 def activate_eq_sink() -> None:
-    """Set effect_input.bt_eq as default sink and ensure it is unmuted."""
+    """Set effect_input.bt_eq as default sink, unmuted, and transparent at 100%."""
     for cmd in (
         ["pactl", "set-default-sink", "effect_input.bt_eq"],
         ["pactl", "set-sink-mute", "effect_input.bt_eq", "0"],
+        ["pactl", "set-sink-volume", "effect_input.bt_eq", "100%"],
     ):
         try:
             subprocess.run(
