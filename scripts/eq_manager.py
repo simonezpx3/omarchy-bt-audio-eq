@@ -453,25 +453,31 @@ def _pipewire_eq_lock():
             fh.close()
 
 
-def _apply_pipewire_eq_conf_and_restart(aeq_filters: list[dict], wait_for_bt: bool = False) -> tuple[bool, str]:
-    """Write 60-bt-eq.conf under an exclusive file lock, restart PipeWire, and rollback if restart fails."""
+pipewire_eq_lock = _pipewire_eq_lock
+
+
+def _apply_pipewire_eq_conf_and_restart_tx(
+    aeq_filters: list[dict], wait_for_bt: bool = False
+) -> tuple[bool, str, tuple[bool, bytes | None, bytes] | None]:
+    """Write 60-bt-eq.conf under an exclusive file lock, restart PipeWire, and return rollback metadata."""
     try:
         with _pipewire_eq_lock():
             if PIPEWIRE_EQ_CONF.is_symlink():
-                return False, "Refusing to overwrite symlinked PipeWire EQ config"
+                return False, "Refusing to overwrite symlinked PipeWire EQ config", None
             had_prev = PIPEWIRE_EQ_CONF.exists()
             prev_conf: bytes | None = None
             if had_prev:
                 try:
                     prev_conf = PIPEWIRE_EQ_CONF.read_bytes()
                 except OSError as exc:
-                    return False, f"Cannot read existing PipeWire EQ config for backup: {exc}"
+                    return False, f"Cannot read existing PipeWire EQ config for backup: {exc}", None
 
             try:
                 written_bytes = write_pipewire_eq_conf(aeq_filters)
             except OSError as exc:
-                return False, f"Failed to write PipeWire EQ config: {exc}"
+                return False, f"Failed to write PipeWire EQ config: {exc}", None
 
+            tx_info = (had_prev, prev_conf, written_bytes)
             try:
                 res = subprocess.run(
                     ["systemctl", "--user", "restart", "pipewire"],
@@ -481,27 +487,32 @@ def _apply_pipewire_eq_conf_and_restart(aeq_filters: list[dict], wait_for_bt: bo
                     check=False,
                 )
             except (OSError, subprocess.TimeoutExpired) as exc:
-                rb_ok, rb_err = _rollback_pipewire_eq_conf(had_prev, prev_conf, written_bytes)
-                return False, _format_failure_with_rollback(f"PipeWire restart failed: {exc}", rb_ok, rb_err)
+                rb_ok, rb_err = _rollback_pipewire_eq_conf(*tx_info)
+                return False, _format_failure_with_rollback(f"PipeWire restart failed: {exc}", rb_ok, rb_err), None
 
             if res.returncode != 0:
-                rb_ok, rb_err = _rollback_pipewire_eq_conf(had_prev, prev_conf, written_bytes)
+                rb_ok, rb_err = _rollback_pipewire_eq_conf(*tx_info)
                 detail = (res.stderr or res.stdout or "").strip() or f"exit {res.returncode}"
-                return False, _format_failure_with_rollback(f"PipeWire restart failed: {detail}", rb_ok, rb_err)
+                return False, _format_failure_with_rollback(f"PipeWire restart failed: {detail}", rb_ok, rb_err), None
 
             for _ in range(16):
                 time.sleep(0.5)
                 eq_ready = bool(find_eq_node_id())
                 bt_ready = True if not wait_for_bt else bool(find_bt_sink_name())
                 if eq_ready and bt_ready:
-                    return True, ""
+                    return True, "", tx_info
 
             if not find_eq_node_id():
-                rb_ok, rb_err = _rollback_pipewire_eq_conf(had_prev, prev_conf, written_bytes)
-                return False, _format_failure_with_rollback("PipeWire EQ sink failed to start after restart", rb_ok, rb_err)
-            return True, ""
+                rb_ok, rb_err = _rollback_pipewire_eq_conf(*tx_info)
+                return False, _format_failure_with_rollback("PipeWire EQ sink failed to start after restart", rb_ok, rb_err), None
+            return True, "", tx_info
     except OSError as exc:
-        return False, f"Cannot acquire PipeWire EQ lock: {exc}"
+        return False, f"Cannot acquire PipeWire EQ lock: {exc}", None
+
+
+def _apply_pipewire_eq_conf_and_restart(aeq_filters: list[dict], wait_for_bt: bool = False) -> tuple[bool, str]:
+    ok, err, _tx = _apply_pipewire_eq_conf_and_restart_tx(aeq_filters, wait_for_bt=wait_for_bt)
+    return ok, err
 
 
 def apply_autoeq(rel_path: str, label: str = "", build_status_fn=None) -> dict:
@@ -559,6 +570,7 @@ def apply_autoeq(rel_path: str, label: str = "", build_status_fn=None) -> dict:
             state["bands"] = bands
             state["autoeqBands"] = list(bands)
             state["autoeqBaseBands"] = base_bands
+            tx_info = None
             if filters:
                 # Check if current 60-bt-eq.conf already has the exact same filter types in aeq_1..N and eq_preamp
                 existing_types: list[str] = []
@@ -575,13 +587,18 @@ def apply_autoeq(rel_path: str, label: str = "", build_status_fn=None) -> dict:
                 target_types = [FILTER_TYPE_MAP.get(f.get("type", "PK"), "bq_peaking") for f in filters]
 
                 if existing_types[:len(target_types)] != target_types or not has_preamp:
-                    restart_ok, restart_err = _apply_pipewire_eq_conf_and_restart(filters, wait_for_bt=True)
+                    restart_ok, restart_err, tx_info = _apply_pipewire_eq_conf_and_restart_tx(filters, wait_for_bt=True)
                     if not restart_ok:
                         return (build_status_fn or (lambda **kw: kw))(ok=False, error=restart_err)
 
-            save_eq_state(state)
             ok, err = apply_eq_live(state)
-            return (build_status_fn or (lambda **kw: kw))(ok=ok, error=err)
+            if not ok:
+                if tx_info is not None:
+                    rb_ok, rb_err = _rollback_pipewire_eq_conf(*tx_info)
+                    err = _format_failure_with_rollback(err, rb_ok, rb_err)
+                return (build_status_fn or (lambda **kw: kw))(ok=False, error=err)
+            save_eq_state(state)
+            return (build_status_fn or (lambda **kw: kw))(ok=True, error="")
     except OSError as exc:
         return (build_status_fn or (lambda **kw: kw))(ok=False, error=f"Cannot acquire PipeWire EQ lock: {exc}")
 
@@ -699,8 +716,9 @@ def _apply_eq_live_locked(state: dict, pw_nodes: list[dict] | None = None) -> tu
             has_preamp_node = "name = eq_preamp" in conf_text
         except OSError:
             conf_slots = max(conf_slots, 0)
+    tx_info = None
     if state.get("enabled") and PIPEWIRE_EQ_CONF.exists() and not has_preamp_node:
-        restart_ok, restart_err = _apply_pipewire_eq_conf_and_restart(aeq_filters, wait_for_bt=False)
+        restart_ok, restart_err, tx_info = _apply_pipewire_eq_conf_and_restart_tx(aeq_filters, wait_for_bt=False)
         if not restart_ok:
             return False, restart_err
         new_id = find_eq_node_id()
@@ -728,7 +746,11 @@ def _apply_eq_live_locked(state: dict, pw_nodes: list[dict] | None = None) -> tu
         check=False,
     )
     if res.returncode != 0:
-        return False, res.stderr.strip() or "pw-cli set-param failed"
+        base_err = res.stderr.strip() or "pw-cli set-param failed"
+        if tx_info is not None:
+            rb_ok, rb_err = _rollback_pipewire_eq_conf(*tx_info)
+            return False, _format_failure_with_rollback(base_err, rb_ok, rb_err)
+        return False, base_err
 
     if state["enabled"]:
         activate_eq_sink()

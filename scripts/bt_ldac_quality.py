@@ -34,6 +34,7 @@ from eq_manager import (
     find_eq_node_id,
     get_eq_sink_volume,
     load_eq_state,
+    pipewire_eq_lock,
     save_eq_state,
     search_autoeq,
     set_eq_sink_volume,
@@ -82,51 +83,57 @@ def build_status(ok: bool = True, error: str = "") -> dict:
     pw_nodes = _load_pw_dump()
     active_codec = telemetry.get("codec") or next((c["label"] for c in codecs if c.get("active")), "")
     bt_connected = bool(device) and not active_codec.upper().startswith("PCM")
-    eq_state = load_eq_state()
-    if not bt_connected and eq_state.get("autoeqActive") and not eq_state.get("autoeqAutoPaused"):
-        overlay = _extract_overlay(eq_state.get("bands", [0.0] * 10), eq_state.get("autoeqBaseBands", [0.0] * 10))
-        eq_state["autoeqAutoPaused"] = True
-        eq_state["autoeqActive"] = False
-        eq_state["bands"] = overlay
-        save_eq_state(eq_state)
-        apply_eq_live(eq_state, pw_nodes=pw_nodes)
-    elif bt_connected and eq_state.get("autoeqAutoPaused") and eq_state.get("autoeqFilters"):
-        overlay = _active_graphic_overlay(eq_state)
-        eq_state["autoeqAutoPaused"] = False
-        eq_state["autoeqActive"] = True
-        eq_state["bands"] = _combine_with_autoeq(overlay, eq_state.get("autoeqBaseBands", [0.0] * 10))
-        eq_state["autoeqBands"] = list(eq_state["bands"])
-        save_eq_state(eq_state)
-        apply_eq_live(eq_state, pw_nodes=pw_nodes)
-    elif bt_connected and eq_state.get("enabled"):
-        ds = subprocess.run(
-            ["pactl", "get-default-sink"],
-            capture_output=True,
-            text=True,
-            timeout=2,
-            check=False,
-        )
-        if ds.returncode == 0 and ds.stdout.strip() != "effect_input.bt_eq" and find_eq_node_id(pw_nodes=pw_nodes):
-            activate_eq_sink()
+    try:
+        with pipewire_eq_lock():
+            eq_state = load_eq_state()
+            if not bt_connected and eq_state.get("autoeqActive") and not eq_state.get("autoeqAutoPaused"):
+                overlay = _extract_overlay(eq_state.get("bands", [0.0] * 10), eq_state.get("autoeqBaseBands", [0.0] * 10))
+                eq_state["autoeqAutoPaused"] = True
+                eq_state["autoeqActive"] = False
+                eq_state["bands"] = overlay
+                live_ok, _ = apply_eq_live(eq_state, pw_nodes=pw_nodes)
+                if live_ok:
+                    save_eq_state(eq_state)
+            elif bt_connected and eq_state.get("autoeqAutoPaused") and eq_state.get("autoeqFilters"):
+                overlay = _active_graphic_overlay(eq_state)
+                eq_state["autoeqAutoPaused"] = False
+                eq_state["autoeqActive"] = True
+                eq_state["bands"] = _combine_with_autoeq(overlay, eq_state.get("autoeqBaseBands", [0.0] * 10))
+                eq_state["autoeqBands"] = list(eq_state["bands"])
+                live_ok, _ = apply_eq_live(eq_state, pw_nodes=pw_nodes)
+                if live_ok:
+                    save_eq_state(eq_state)
+            elif bt_connected and eq_state.get("enabled"):
+                ds = subprocess.run(
+                    ["pactl", "get-default-sink"],
+                    capture_output=True,
+                    text=True,
+                    timeout=2,
+                    check=False,
+                )
+                if ds.returncode == 0 and ds.stdout.strip() != "effect_input.bt_eq" and find_eq_node_id(pw_nodes=pw_nodes):
+                    activate_eq_sink()
 
-    current_mode = "bt" if bt_connected else "system"
-    if eq_state.get("enabled"):
-        prev_mode = eq_state.get("lastAudioMode", "")
-        cur_vol = get_eq_sink_volume()
-        if prev_mode and prev_mode != current_mode:
-            if cur_vol >= 0:
-                eq_state[f"{prev_mode}Volume"] = cur_vol
-            target_vol = int(eq_state.get(f"{current_mode}Volume", -1))
-            if target_vol >= 0:
-                set_eq_sink_volume(target_vol)
-            eq_state["lastAudioMode"] = current_mode
-            save_eq_state(eq_state)
-        elif cur_vol >= 0:
-            vol_key = f"{current_mode}Volume"
-            if eq_state.get("lastAudioMode") != current_mode or eq_state.get(vol_key) != cur_vol:
-                eq_state["lastAudioMode"] = current_mode
-                eq_state[vol_key] = cur_vol
-                save_eq_state(eq_state)
+            current_mode = "bt" if bt_connected else "system"
+            if eq_state.get("enabled"):
+                prev_mode = eq_state.get("lastAudioMode", "")
+                cur_vol = get_eq_sink_volume()
+                if prev_mode and prev_mode != current_mode:
+                    if cur_vol >= 0:
+                        eq_state[f"{prev_mode}Volume"] = cur_vol
+                    target_vol = int(eq_state.get(f"{current_mode}Volume", -1))
+                    if target_vol >= 0:
+                        set_eq_sink_volume(target_vol)
+                    eq_state["lastAudioMode"] = current_mode
+                    save_eq_state(eq_state)
+                elif cur_vol >= 0:
+                    vol_key = f"{current_mode}Volume"
+                    if eq_state.get("lastAudioMode") != current_mode or eq_state.get(vol_key) != cur_vol:
+                        eq_state["lastAudioMode"] = current_mode
+                        eq_state[vol_key] = cur_vol
+                        save_eq_state(eq_state)
+    except OSError:
+        eq_state = load_eq_state()
 
     qspec = get_quality_spec(active_codec)
     force_rate, clock_rate = get_system_rate_info()
@@ -385,89 +392,100 @@ def main() -> int:
         print(json.dumps(status))
         return 0 if status["ok"] else 1
     if args[0] == "eq-toggle":
-        state = load_eq_state()
-        state["enabled"] = not state["enabled"]
-        save_eq_state(state)
-        ok, err = apply_eq_live(state)
+        with pipewire_eq_lock():
+            state = load_eq_state()
+            state["enabled"] = not state["enabled"]
+            ok, err = apply_eq_live(state)
+            if ok:
+                save_eq_state(state)
         print(json.dumps(build_status(ok=ok, error=err)))
         return 0 if ok else 1
     if args[0] == "eq-preset" and len(args) >= 2:
         name = args[1]
-        state = load_eq_state()
-        base = state.get("autoeqBaseBands", [0.0] * 10)
-        if name == "Custom":
-            overlay = list(state.get("customBands", [0.0] * 10))
-            state["enabled"] = True
-            state["preset"] = "Custom"
-            state["bands"] = _combine_with_autoeq(overlay, base) if state.get("autoeqActive") else overlay
-        elif name == "AutoEq":
-            state["enabled"] = True
-            state["preset"] = "AutoEq"
-            state["autoeqActive"] = bool(state.get("autoeqFilters"))
-            state["bands"] = list(state.get("autoeqBands", [0.0] * 10))
-        elif name in EQ_PRESETS:
-            overlay = list(EQ_PRESETS[name])
-            state["enabled"] = True
-            state["preset"] = name
-            state["bands"] = _combine_with_autoeq(overlay, base) if state.get("autoeqActive") else overlay
-        else:
-            print(json.dumps(build_status(ok=False, error=f"Unknown preset: {name}")))
-            return 1
-        save_eq_state(state)
-        ok, err = apply_eq_live(state)
+        with pipewire_eq_lock():
+            state = load_eq_state()
+            base = state.get("autoeqBaseBands", [0.0] * 10)
+            if name == "Custom":
+                overlay = list(state.get("customBands", [0.0] * 10))
+                state["enabled"] = True
+                state["preset"] = "Custom"
+                state["bands"] = _combine_with_autoeq(overlay, base) if state.get("autoeqActive") else overlay
+            elif name == "AutoEq":
+                state["enabled"] = True
+                state["preset"] = "AutoEq"
+                state["autoeqActive"] = bool(state.get("autoeqFilters"))
+                state["bands"] = list(state.get("autoeqBands", [0.0] * 10))
+            elif name in EQ_PRESETS:
+                overlay = list(EQ_PRESETS[name])
+                state["enabled"] = True
+                state["preset"] = name
+                state["bands"] = _combine_with_autoeq(overlay, base) if state.get("autoeqActive") else overlay
+            else:
+                print(json.dumps(build_status(ok=False, error=f"Unknown preset: {name}")))
+                return 1
+            ok, err = apply_eq_live(state)
+            if ok:
+                save_eq_state(state)
         print(json.dumps(build_status(ok=ok, error=err)))
         return 0 if ok else 1
     if args[0] == "autoeq-toggle":
-        state = load_eq_state()
-        base = state.get("autoeqBaseBands", [0.0] * 10)
-        if state.get("autoeqActive"):
-            overlay = _extract_overlay(state.get("bands", [0.0] * 10), base)
-            state["autoeqActive"] = False
-            state["bands"] = overlay
-            if state.get("preset") == "AutoEq":
-                state["preset"] = "Flat" if all(abs(x) < 0.05 for x in overlay) else "Custom"
-        else:
-            if not state.get("autoeqFilters"):
-                print(json.dumps(build_status(ok=False, error="No AutoEq profile selected")))
-                return 1
-            overlay = _active_graphic_overlay(state)
-            state["enabled"] = True
-            state["autoeqActive"] = True
-            state["bands"] = _combine_with_autoeq(overlay, base)
-            state["autoeqBands"] = list(state["bands"])
-            if not state.get("preset") or state.get("preset") == "Flat":
-                state["preset"] = "Flat"
-        save_eq_state(state)
-        ok, err = apply_eq_live(state)
+        with pipewire_eq_lock():
+            state = load_eq_state()
+            base = state.get("autoeqBaseBands", [0.0] * 10)
+            if state.get("autoeqActive"):
+                overlay = _extract_overlay(state.get("bands", [0.0] * 10), base)
+                state["autoeqActive"] = False
+                state["bands"] = overlay
+                if state.get("preset") == "AutoEq":
+                    state["preset"] = "Flat" if all(abs(x) < 0.05 for x in overlay) else "Custom"
+            else:
+                if not state.get("autoeqFilters"):
+                    print(json.dumps(build_status(ok=False, error="No AutoEq profile selected")))
+                    return 1
+                overlay = _active_graphic_overlay(state)
+                state["enabled"] = True
+                state["autoeqActive"] = True
+                state["bands"] = _combine_with_autoeq(overlay, base)
+                state["autoeqBands"] = list(state["bands"])
+                if not state.get("preset") or state.get("preset") == "Flat":
+                    state["preset"] = "Flat"
+            ok, err = apply_eq_live(state)
+            if ok:
+                save_eq_state(state)
         print(json.dumps(build_status(ok=ok, error=err)))
         return 0 if ok else 1
     if args[0] == "preamp-toggle":
-        state = load_eq_state()
-        state["preampEnabled"] = not bool(state.get("preampEnabled", True))
-        save_eq_state(state)
-        ok, err = apply_eq_live(state)
+        with pipewire_eq_lock():
+            state = load_eq_state()
+            state["preampEnabled"] = not bool(state.get("preampEnabled", True))
+            ok, err = apply_eq_live(state)
+            if ok:
+                save_eq_state(state)
         print(json.dumps(build_status(ok=ok, error=err)))
         return 0 if ok else 1
     if args[0] == "eq-save-custom":
-        state = load_eq_state()
-        state["customBands"] = _active_graphic_overlay(state)
-        state["preset"] = "Custom"
-        save_eq_state(state)
+        with pipewire_eq_lock():
+            state = load_eq_state()
+            state["customBands"] = _active_graphic_overlay(state)
+            state["preset"] = "Custom"
+            save_eq_state(state)
         print(json.dumps(build_status(ok=True)))
         return 0
     if args[0] == "eq-reset-custom":
-        state = load_eq_state()
-        state["customBands"] = [0.0] * 10
-        ok, err = True, ""
-        if state.get("preset") == "Custom":
-            base = state.get("autoeqBaseBands", [0.0] * 10)
-            state["bands"] = list(base) if state.get("autoeqActive") else ([0.0] * 10)
-            if state.get("autoeqActive"):
-                state["autoeqBands"] = list(state["bands"])
-            save_eq_state(state)
-            ok, err = apply_eq_live(state)
-        else:
-            save_eq_state(state)
+        with pipewire_eq_lock():
+            state = load_eq_state()
+            state["customBands"] = [0.0] * 10
+            ok, err = True, ""
+            if state.get("preset") == "Custom":
+                base = state.get("autoeqBaseBands", [0.0] * 10)
+                state["bands"] = list(base) if state.get("autoeqActive") else ([0.0] * 10)
+                if state.get("autoeqActive"):
+                    state["autoeqBands"] = list(state["bands"])
+                ok, err = apply_eq_live(state)
+                if ok:
+                    save_eq_state(state)
+            else:
+                save_eq_state(state)
         print(json.dumps(build_status(ok=ok, error=err)))
         return 0 if ok else 1
     if args[0] == "autoeq-search" and len(args) >= 2:
@@ -485,15 +503,17 @@ def main() -> int:
         if idx < 0 or idx > 9:
             print(json.dumps(build_status(ok=False, error="Band index must be 0..9")))
             return 1
-        state = load_eq_state()
-        state["enabled"] = True
-        state["bands"][idx] = max(-15.0, min(15.0, round(val * 2.0) / 2.0))
-        state["preset"] = "Custom"
-        state["customBands"] = _active_graphic_overlay(state)
-        if state.get("autoeqActive"):
-            state["autoeqBands"] = list(state["bands"])
-        save_eq_state(state)
-        ok, err = apply_eq_live(state)
+        with pipewire_eq_lock():
+            state = load_eq_state()
+            state["enabled"] = True
+            state["bands"][idx] = max(-15.0, min(15.0, round(val * 2.0) / 2.0))
+            state["preset"] = "Custom"
+            state["customBands"] = _active_graphic_overlay(state)
+            if state.get("autoeqActive"):
+                state["autoeqBands"] = list(state["bands"])
+            ok, err = apply_eq_live(state)
+            if ok:
+                save_eq_state(state)
         print(json.dumps(build_status(ok=ok, error=err)))
         return 0 if ok else 1
     if args[0] == "eq-band" and len(args) >= 3:
@@ -502,15 +522,17 @@ def main() -> int:
         if idx < 0 or idx > 9:
             print(json.dumps(build_status(ok=False, error="Band index must be 0..9")))
             return 1
-        state = load_eq_state()
-        state["enabled"] = True
-        state["bands"][idx] = max(-15.0, min(15.0, round((state["bands"][idx] + delta) * 2.0) / 2.0))
-        state["preset"] = "Custom"
-        state["customBands"] = _active_graphic_overlay(state)
-        if state.get("autoeqActive"):
-            state["autoeqBands"] = list(state["bands"])
-        save_eq_state(state)
-        ok, err = apply_eq_live(state)
+        with pipewire_eq_lock():
+            state = load_eq_state()
+            state["enabled"] = True
+            state["bands"][idx] = max(-15.0, min(15.0, round((state["bands"][idx] + delta) * 2.0) / 2.0))
+            state["preset"] = "Custom"
+            state["customBands"] = _active_graphic_overlay(state)
+            if state.get("autoeqActive"):
+                state["autoeqBands"] = list(state["bands"])
+            ok, err = apply_eq_live(state)
+            if ok:
+                save_eq_state(state)
         print(json.dumps(build_status(ok=ok, error=err)))
         return 0 if ok else 1
 
