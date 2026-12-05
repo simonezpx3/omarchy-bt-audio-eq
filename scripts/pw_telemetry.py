@@ -374,20 +374,23 @@ def set_sample_rate(hz_str: str, build_status_fn=None) -> dict:
         return (build_status_fn or (lambda **kw: kw))(ok=False, error=f"Unsupported sample rate: {hz}")
 
     allowed_val = "[ 44100 48000 88200 96000 192000 ]"
-    r1 = subprocess.run(
-        ["pw-metadata", "-n", "settings", "0", "clock.allowed-rates", allowed_val],
-        capture_output=True,
-        text=True,
-        timeout=3,
-        check=False,
-    )
-    r2 = subprocess.run(
-        ["pw-metadata", "-n", "settings", "0", "clock.force-rate", str(hz)],
-        capture_output=True,
-        text=True,
-        timeout=3,
-        check=False,
-    )
+    try:
+        r1 = subprocess.run(
+            ["pw-metadata", "-n", "settings", "0", "clock.allowed-rates", allowed_val],
+            capture_output=True,
+            text=True,
+            timeout=3,
+            check=False,
+        )
+        r2 = subprocess.run(
+            ["pw-metadata", "-n", "settings", "0", "clock.force-rate", str(hz)],
+            capture_output=True,
+            text=True,
+            timeout=3,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return (build_status_fn or (lambda **kw: kw))(ok=False, error=f"Failed to set sample rate via pw-metadata: {exc}")
     if r1.returncode != 0 or r2.returncode != 0:
         err = (r2.stderr or r1.stderr).strip() or "Failed to set sample rate via pw-metadata"
         return (build_status_fn or (lambda **kw: kw))(ok=False, error=err)

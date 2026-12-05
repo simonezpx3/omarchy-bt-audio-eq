@@ -3,6 +3,7 @@
 
 import copy
 import json
+import math
 import re
 import subprocess
 import sys
@@ -25,13 +26,13 @@ from eq_manager import (
     PIPEWIRE_EQ_CONF,  # noqa: F401
     VALID_MODES,
     _active_graphic_overlay,
-    _atomic_write_text,
+    _atomic_write_bytes,
     _combine_with_autoeq,
     _extract_overlay,
     _fetch_bounded_text,  # noqa: F401
     _load_pw_dump,
     activate_eq_sink,
-    apply_eq_live,
+    commit_eq_update,
     find_eq_node_id,
     get_eq_sink_volume,
     load_eq_state,
@@ -84,8 +85,16 @@ def build_status(ok: bool = True, error: str = "") -> dict:
     pw_nodes = _load_pw_dump()
     active_codec = telemetry.get("codec") or next((c["label"] for c in codecs if c.get("active")), "")
     bt_connected = bool(device) and not active_codec.upper().startswith("PCM")
+    lock_cm = pipewire_eq_lock()
     try:
-        with pipewire_eq_lock():
+        lock_cm.__enter__()
+    except OSError:
+        eq_state = load_eq_state()
+        lock_cm = None
+
+    if lock_cm is not None:
+        try:
+            pw_nodes = _load_pw_dump()
             eq_state = load_eq_state()
             if not bt_connected and eq_state.get("autoeqActive") and not eq_state.get("autoeqAutoPaused"):
                 candidate = copy.deepcopy(eq_state)
@@ -93,10 +102,9 @@ def build_status(ok: bool = True, error: str = "") -> dict:
                 candidate["autoeqAutoPaused"] = True
                 candidate["autoeqActive"] = False
                 candidate["bands"] = overlay
-                live_ok, _ = apply_eq_live(candidate, pw_nodes=pw_nodes)
+                live_ok, _ = commit_eq_update(eq_state, candidate, pw_nodes=pw_nodes)
                 if live_ok:
                     eq_state = candidate
-                    save_eq_state(eq_state)
             elif bt_connected and eq_state.get("autoeqAutoPaused") and eq_state.get("autoeqFilters"):
                 candidate = copy.deepcopy(eq_state)
                 overlay = _active_graphic_overlay(candidate)
@@ -104,10 +112,9 @@ def build_status(ok: bool = True, error: str = "") -> dict:
                 candidate["autoeqActive"] = True
                 candidate["bands"] = _combine_with_autoeq(overlay, candidate.get("autoeqBaseBands", [0.0] * 10))
                 candidate["autoeqBands"] = list(candidate["bands"])
-                live_ok, _ = apply_eq_live(candidate, pw_nodes=pw_nodes)
+                live_ok, _ = commit_eq_update(eq_state, candidate, pw_nodes=pw_nodes)
                 if live_ok:
                     eq_state = candidate
-                    save_eq_state(eq_state)
             elif bt_connected and eq_state.get("enabled"):
                 try:
                     ds = subprocess.run(
@@ -133,15 +140,21 @@ def build_status(ok: bool = True, error: str = "") -> dict:
                     if target_vol >= 0:
                         set_eq_sink_volume(target_vol)
                     eq_state["lastAudioMode"] = current_mode
-                    save_eq_state(eq_state)
+                    try:
+                        save_eq_state(eq_state)
+                    except OSError:
+                        pass
                 elif cur_vol >= 0:
                     vol_key = f"{current_mode}Volume"
                     if eq_state.get("lastAudioMode") != current_mode or eq_state.get(vol_key) != cur_vol:
                         eq_state["lastAudioMode"] = current_mode
                         eq_state[vol_key] = cur_vol
-                        save_eq_state(eq_state)
-    except OSError:
-        eq_state = load_eq_state()
+                        try:
+                            save_eq_state(eq_state)
+                        except OSError:
+                            pass
+        finally:
+            lock_cm.__exit__(None, None, None)
 
     qspec = get_quality_spec(active_codec)
     force_rate, clock_rate = get_system_rate_info()
@@ -182,20 +195,25 @@ def set_codec(target_profile: str) -> dict:
     _, _, _, card, _ = get_bt_device_info()
     if not card:
         return build_status(ok=False, error="No Bluetooth audio card connected")
-    res = subprocess.run(
-        ["pactl", "set-card-profile", card, prof],
-        capture_output=True,
-        text=True,
-        timeout=5,
-        check=False,
-    )
+    try:
+        res = subprocess.run(
+            ["pactl", "set-card-profile", card, prof],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return build_status(ok=False, error=f"Failed to switch codec: {exc}")
     if res.returncode != 0:
         return build_status(ok=False, error=res.stderr.strip() or "Failed to switch codec")
     time.sleep(0.3)
     return build_status(ok=True)
 
 
-def _upsert_wireplumber_prop(prop_name: str, prop_regex: re.Pattern, value_literal: str) -> None:
+def _upsert_wireplumber_prop(prop_name: str, prop_regex: re.Pattern, value_literal: str) -> bytes:
+    if CONF_PATH.is_symlink():
+        raise OSError("Refusing to overwrite symlinked WirePlumber config")
     CONF_PATH.parent.mkdir(parents=True, exist_ok=True)
     if CONF_PATH.exists():
         text = CONF_PATH.read_text(encoding="utf-8")
@@ -237,29 +255,89 @@ def _upsert_wireplumber_prop(prop_name: str, prop_regex: re.Pattern, value_liter
             "]\n"
         )
 
-    _atomic_write_text(CONF_PATH, updated, mode=0o644)
+    encoded = updated.encode("utf-8")
+    _atomic_write_bytes(CONF_PATH, encoded, mode=0o644)
+    return encoded
+
+
+def _rollback_wireplumber_conf(had_prev: bool, prev_bytes: bytes | None, expected_written: bytes) -> tuple[bool, str]:
+    if CONF_PATH.is_symlink():
+        return False, "rollback aborted: config became a symlink"
+    try:
+        if CONF_PATH.read_bytes() != expected_written:
+            return False, "rollback aborted: config was modified externally"
+        if had_prev:
+            if prev_bytes is None:
+                return False, "rollback aborted: missing backup bytes"
+            _atomic_write_bytes(CONF_PATH, prev_bytes, mode=0o644)
+        else:
+            CONF_PATH.unlink(missing_ok=True)
+    except OSError as exc:
+        return False, f"rollback failed: {exc}"
+    try:
+        subprocess.run(
+            ["systemctl", "--user", "restart", "wireplumber"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return True, ""
 
 
 def set_quality(target: str) -> dict:
     raw = target.strip().lower()
     mode = ALIASES.get(raw, raw)
     if mode in VALID_MODES:
-        _upsert_wireplumber_prop("bluez5.a2dp.ldac.quality", re.compile(r'(bluez5\.a2dp\.ldac\.quality\s*=\s*)"[^"]+"'), f'"{mode}"')
+        prop_args = ("bluez5.a2dp.ldac.quality", re.compile(r'(bluez5\.a2dp\.ldac\.quality\s*=\s*)"[^"]+"'), f'"{mode}"')
     elif mode in AAC_MODES:
-        _upsert_wireplumber_prop("bluez5.a2dp.aac.bitratemode", AAC_MODE_RE, mode)
+        prop_args = ("bluez5.a2dp.aac.bitratemode", AAC_MODE_RE, mode)
     else:
         return build_status(ok=False, error=f"Unsupported quality mode: {target}")
 
-    res = subprocess.run(
-        ["systemctl", "--user", "restart", "wireplumber"],
-        capture_output=True,
-        text=True,
-        timeout=10,
-        check=False,
-    )
-    if res.returncode != 0:
-        err = res.stderr.strip() or "Failed to restart wireplumber"
-        return build_status(ok=False, error=err)
+    lock_cm = pipewire_eq_lock()
+    try:
+        lock_cm.__enter__()
+    except OSError as exc:
+        return build_status(ok=False, error=f"Cannot acquire lock: {exc}")
+
+    try:
+        if CONF_PATH.is_symlink():
+            return build_status(ok=False, error="Refusing to overwrite symlinked WirePlumber config")
+        had_prev = CONF_PATH.exists()
+        prev_bytes: bytes | None = None
+        if had_prev:
+            try:
+                prev_bytes = CONF_PATH.read_bytes()
+            except OSError as exc:
+                return build_status(ok=False, error=f"Cannot read existing WirePlumber config: {exc}")
+
+        try:
+            written_bytes = _upsert_wireplumber_prop(*prop_args)
+        except OSError as exc:
+            return build_status(ok=False, error=f"Failed to write WirePlumber config: {exc}")
+
+        try:
+            res = subprocess.run(
+                ["systemctl", "--user", "restart", "wireplumber"],
+                capture_output=True,
+                text=True,
+                timeout=10,
+                check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            rb_ok, rb_err = _rollback_wireplumber_conf(had_prev, prev_bytes, written_bytes)
+            detail = "rolled back config" if rb_ok else rb_err
+            return build_status(ok=False, error=f"Failed to restart wireplumber: {exc}; {detail}")
+        if res.returncode != 0:
+            err = res.stderr.strip() or "Failed to restart wireplumber"
+            rb_ok, rb_err = _rollback_wireplumber_conf(had_prev, prev_bytes, written_bytes)
+            detail = "rolled back config" if rb_ok else rb_err
+            return build_status(ok=False, error=f"{err}; {detail}")
+    finally:
+        lock_cm.__exit__(None, None, None)
 
     return build_status(ok=True)
 
@@ -320,13 +398,16 @@ def set_adapter(target_hci: str) -> dict:
         _, new_profile, new_hci, new_card, _ = get_bt_device_info()
         if new_hci == target_name:
             if new_card and (not new_profile or new_profile == "off"):
-                subprocess.run(
-                    ["pactl", "set-card-profile", new_card, "a2dp-sink"],
-                    capture_output=True,
-                    text=True,
-                    timeout=5,
-                    check=False,
-                )
+                try:
+                    subprocess.run(
+                        ["pactl", "set-card-profile", new_card, "a2dp-sink"],
+                        capture_output=True,
+                        text=True,
+                        timeout=5,
+                        check=False,
+                    )
+                except (OSError, subprocess.SubprocessError):
+                    pass
             return build_status(ok=True)
         time.sleep(0.3)
 
@@ -401,17 +482,17 @@ def main() -> int:
         return 0 if status["ok"] else 1
     if args[0] == "eq-toggle":
         with pipewire_eq_lock():
-            state = load_eq_state()
+            prev_state = load_eq_state()
+            state = copy.deepcopy(prev_state)
             state["enabled"] = not state["enabled"]
-            ok, err = apply_eq_live(state)
-            if ok:
-                save_eq_state(state)
+            ok, err = commit_eq_update(prev_state, state)
         print(json.dumps(build_status(ok=ok, error=err)))
         return 0 if ok else 1
     if args[0] == "eq-preset" and len(args) >= 2:
         name = args[1]
         with pipewire_eq_lock():
-            state = load_eq_state()
+            prev_state = load_eq_state()
+            state = copy.deepcopy(prev_state)
             base = state.get("autoeqBaseBands", [0.0] * 10)
             if name == "Custom":
                 overlay = list(state.get("customBands", [0.0] * 10))
@@ -431,14 +512,13 @@ def main() -> int:
             else:
                 print(json.dumps(build_status(ok=False, error=f"Unknown preset: {name}")))
                 return 1
-            ok, err = apply_eq_live(state)
-            if ok:
-                save_eq_state(state)
+            ok, err = commit_eq_update(prev_state, state)
         print(json.dumps(build_status(ok=ok, error=err)))
         return 0 if ok else 1
     if args[0] == "autoeq-toggle":
         with pipewire_eq_lock():
-            state = load_eq_state()
+            prev_state = load_eq_state()
+            state = copy.deepcopy(prev_state)
             base = state.get("autoeqBaseBands", [0.0] * 10)
             if state.get("autoeqActive"):
                 overlay = _extract_overlay(state.get("bands", [0.0] * 10), base)
@@ -457,31 +537,33 @@ def main() -> int:
                 state["autoeqBands"] = list(state["bands"])
                 if not state.get("preset") or state.get("preset") == "Flat":
                     state["preset"] = "Flat"
-            ok, err = apply_eq_live(state)
-            if ok:
-                save_eq_state(state)
+            ok, err = commit_eq_update(prev_state, state)
         print(json.dumps(build_status(ok=ok, error=err)))
         return 0 if ok else 1
     if args[0] == "preamp-toggle":
         with pipewire_eq_lock():
-            state = load_eq_state()
+            prev_state = load_eq_state()
+            state = copy.deepcopy(prev_state)
             state["preampEnabled"] = not bool(state.get("preampEnabled", True))
-            ok, err = apply_eq_live(state)
-            if ok:
-                save_eq_state(state)
+            ok, err = commit_eq_update(prev_state, state)
         print(json.dumps(build_status(ok=ok, error=err)))
         return 0 if ok else 1
     if args[0] == "eq-save-custom":
+        ok, err = True, ""
         with pipewire_eq_lock():
             state = load_eq_state()
             state["customBands"] = _active_graphic_overlay(state)
             state["preset"] = "Custom"
-            save_eq_state(state)
-        print(json.dumps(build_status(ok=True)))
-        return 0
+            try:
+                save_eq_state(state)
+            except OSError as exc:
+                ok, err = False, f"Failed to save EQ state: {exc}"
+        print(json.dumps(build_status(ok=ok, error=err)))
+        return 0 if ok else 1
     if args[0] == "eq-reset-custom":
         with pipewire_eq_lock():
-            state = load_eq_state()
+            prev_state = load_eq_state()
+            state = copy.deepcopy(prev_state)
             state["customBands"] = [0.0] * 10
             ok, err = True, ""
             if state.get("preset") == "Custom":
@@ -489,11 +571,12 @@ def main() -> int:
                 state["bands"] = list(base) if state.get("autoeqActive") else ([0.0] * 10)
                 if state.get("autoeqActive"):
                     state["autoeqBands"] = list(state["bands"])
-                ok, err = apply_eq_live(state)
-                if ok:
-                    save_eq_state(state)
+                ok, err = commit_eq_update(prev_state, state)
             else:
-                save_eq_state(state)
+                try:
+                    save_eq_state(state)
+                except OSError as exc:
+                    ok, err = False, f"Failed to save EQ state: {exc}"
         print(json.dumps(build_status(ok=ok, error=err)))
         return 0 if ok else 1
     if args[0] == "autoeq-search" and len(args) >= 2:
@@ -506,41 +589,53 @@ def main() -> int:
         print(json.dumps(status))
         return 0 if status["ok"] else 1
     if args[0] == "eq-set" and len(args) >= 3:
-        idx = int(args[1])
-        val = float(args[2])
+        try:
+            idx = int(args[1])
+            val = float(args[2])
+        except ValueError:
+            print(json.dumps(build_status(ok=False, error="Invalid band index or value")))
+            return 1
+        if not math.isfinite(val):
+            print(json.dumps(build_status(ok=False, error="Band value must be finite")))
+            return 1
         if idx < 0 or idx > 9:
             print(json.dumps(build_status(ok=False, error="Band index must be 0..9")))
             return 1
         with pipewire_eq_lock():
-            state = load_eq_state()
+            prev_state = load_eq_state()
+            state = copy.deepcopy(prev_state)
             state["enabled"] = True
             state["bands"][idx] = max(-15.0, min(15.0, round(val * 2.0) / 2.0))
             state["preset"] = "Custom"
             state["customBands"] = _active_graphic_overlay(state)
             if state.get("autoeqActive"):
                 state["autoeqBands"] = list(state["bands"])
-            ok, err = apply_eq_live(state)
-            if ok:
-                save_eq_state(state)
+            ok, err = commit_eq_update(prev_state, state)
         print(json.dumps(build_status(ok=ok, error=err)))
         return 0 if ok else 1
     if args[0] == "eq-band" and len(args) >= 3:
-        idx = int(args[1])
-        delta = float(args[2])
+        try:
+            idx = int(args[1])
+            delta = float(args[2])
+        except ValueError:
+            print(json.dumps(build_status(ok=False, error="Invalid band index or value")))
+            return 1
+        if not math.isfinite(delta):
+            print(json.dumps(build_status(ok=False, error="Band value must be finite")))
+            return 1
         if idx < 0 or idx > 9:
             print(json.dumps(build_status(ok=False, error="Band index must be 0..9")))
             return 1
         with pipewire_eq_lock():
-            state = load_eq_state()
+            prev_state = load_eq_state()
+            state = copy.deepcopy(prev_state)
             state["enabled"] = True
             state["bands"][idx] = max(-15.0, min(15.0, round((state["bands"][idx] + delta) * 2.0) / 2.0))
             state["preset"] = "Custom"
             state["customBands"] = _active_graphic_overlay(state)
             if state.get("autoeqActive"):
                 state["autoeqBands"] = list(state["bands"])
-            ok, err = apply_eq_live(state)
-            if ok:
-                save_eq_state(state)
+            ok, err = commit_eq_update(prev_state, state)
         print(json.dumps(build_status(ok=ok, error=err)))
         return 0 if ok else 1
 
