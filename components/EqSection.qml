@@ -309,7 +309,7 @@ ColumnLayout {
               target: customResetIcon
               from: 0
               to: 360
-              duration: 600
+              duration: Style.duration(280)
               running: false
             }
           }
@@ -320,7 +320,7 @@ ColumnLayout {
             hoverEnabled: true
             cursorShape: Qt.PointingHandCursor
             onClicked: {
-              customResetSpinner.restart();
+              if (Style.duration(280) > 0) customResetSpinner.restart();
               if (eqRoot.hostWidget) eqRoot.hostWidget.resetCustomEq();
             }
           }
