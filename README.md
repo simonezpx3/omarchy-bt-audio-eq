@@ -18,7 +18,7 @@ Omarchy Quattro bar widget for controlling Bluetooth A2DP codecs, codec quality,
   - Stage 1: Parametric EQ (`PK` / `LSC` / `HSC` biquads) from the AutoEq database, automatically paused when Bluetooth disconnects and resumed on reconnect.
   - Stage 2: 10-band ISO graphic EQ (`31 Hz` – `16 kHz`, `±15 dB`) layered on top of Stage 1 with `Bass`, `V-Shape`, `Vocal`, `Warm`, `Flat`, and `Custom` presets.
   - **Composite Auto-Preamp**: Evaluates the combined RBJ biquad curve (`20 Hz – 20 kHz`) and adjusts the `eq_preamp` gain node live (`ON`/`OFF` toggle, with automatic `60-bt-eq.conf` migration).
-  - **Per-Mode Volume Memory**: Remembers separate `effect_input.bt_eq` volumes for Bluetooth and System Audio so disconnecting BT never causes sudden volume jumps.
+  - **Per-Mode Volume Memory**: Keeps `effect_input.bt_eq` transparent at `100%` (`0.00 dB`) and remembers separate physical output sink volumes (`bluez_output.*` for Bluetooth vs `alsa_output.*` for System Audio) across connect/disconnect transitions.
 - **Bluetooth Battery Telemetry**: Displays connected headphone battery level in the panel header and tooltip (with automatic `L / R / Case` split when exposed by UPower).
 - **Live 32-Band Spectrum & Click-Through Wave Overlay**: Renders a smooth 32-band FFT curve with glow and peak-hold behind the EQ sliders while the panel is open, plus an optional bottom-edge click-through `WaveOverlay` toggled by right-clicking the bar icon.
 - **Event-Driven Updates**: Uses `pactl subscribe` for instant connect/disconnect/profile updates with zero background Python polling when the panel is closed.
@@ -43,10 +43,37 @@ omarchy plugin add https://github.com/simonezpx3/omarchy-bt-audio-eq.git --enabl
 
 ## Files & Network Behavior
 
-- **WirePlumber config**: Writes `bluez5.a2dp.ldac.quality` and `bluez5.a2dp.aac.bitratemode` to `~/.config/wireplumber/wireplumber.conf.d/50-bluez-ldac.conf` and restarts `wireplumber` on quality change.
-- **PipeWire EQ config**: Writes the `Equalizer` `filter-chain` (`effect_input.bt_eq`) to `~/.config/pipewire/pipewire.conf.d/60-bt-eq.conf` and restarts `pipewire` only when the AutoEq filter slot layout changes.
-- **State & Cache**: Stores EQ state and 7-day AutoEq index cache in `~/.local/state/simonez-btquality/`.
+- **WirePlumber config**: Writes `bluez5.a2dp.ldac.quality` and `bluez5.a2dp.aac.bitratemode` (`0600`) to `~/.config/wireplumber/wireplumber.conf.d/50-bluez-ldac.conf` and restarts `wireplumber` on explicit quality change.
+- **PipeWire EQ config**: Writes the `Equalizer` `filter-chain` (`effect_input.bt_eq`, `0600`) to `~/.config/pipewire/pipewire.conf.d/60-bt-eq.conf` when enabling EQ or changing the AutoEq filter slot layout, and restarts `pipewire` only when the graph must be rebuilt.
+- **State & Cache**: Stores EQ state and 7-day AutoEq index cache (`0600`) in `~/.local/state/simonez-btquality/` (`get` is strictly read-only; state/volume sync runs on `sync` events or explicit user actions).
 - **Network**: AutoEq search and profile download fetch over HTTPS strictly from `raw.githubusercontent.com` (`jaakkopasanen/AutoEq`) with response size limits (`2 MB` index, `128 KB` profile).
+
+## Removing
+
+Remove the plugin with:
+
+```bash
+omarchy plugin remove simonez.btquality
+```
+
+This deletes the plugin directory itself. User-owned configuration and state files created outside the plugin directory persist across removal:
+
+- `~/.config/wireplumber/wireplumber.conf.d/50-bluez-ldac.conf` (LDAC/AAC quality tuning)
+- `~/.config/pipewire/pipewire.conf.d/60-bt-eq.conf` (PipeWire `effect_input.bt_eq` filter-chain)
+- `~/.local/state/simonez-btquality/eq_state.json`, `autoeq_index.json`, `last_device.json`, `pipewire-eq.lock`
+
+To revert audio configuration and remove those residual files manually:
+
+```bash
+rm -f ~/.config/wireplumber/wireplumber.conf.d/50-bluez-ldac.conf \
+      ~/.config/pipewire/pipewire.conf.d/60-bt-eq.conf \
+      ~/.local/state/simonez-btquality/eq_state.json \
+      ~/.local/state/simonez-btquality/autoeq_index.json \
+      ~/.local/state/simonez-btquality/last_device.json \
+      ~/.local/state/simonez-btquality/pipewire-eq.lock
+rmdir ~/.local/state/simonez-btquality 2>/dev/null || true
+systemctl --user restart pipewire wireplumber
+```
 
 ## Acknowledgments
 

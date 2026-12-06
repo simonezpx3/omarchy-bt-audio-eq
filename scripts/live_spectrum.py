@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
-"""Stream 20-band log-spaced spectrum levels (0.0..1.0) from PipeWire default monitor."""
+"""Stream 32-band log-spaced spectrum levels (0.0..1.0) from PipeWire default monitor."""
 
-from array import array
 import cmath
 import json
 import math
+import os
 import signal
 import subprocess
 import sys
+from array import array
 
 try:
     import numpy as np
@@ -88,6 +89,9 @@ class _PurePyFFT:
 
 def main() -> int:
     try:
+        env = dict(os.environ)
+        env["LC_ALL"] = "C"
+        env["LANG"] = "C"
         proc = subprocess.Popen(
             [
                 "parec",
@@ -99,6 +103,8 @@ def main() -> int:
             ],
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
+            env=env,
+            start_new_session=True,
         )
     except FileNotFoundError:
         return 0

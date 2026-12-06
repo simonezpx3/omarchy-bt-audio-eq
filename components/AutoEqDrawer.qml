@@ -12,6 +12,7 @@ BorderSurface {
   required property color accent
   required property string uiFont
   signal profileApplied()
+  signal escapeRequested()
   function focusSearch() { autoeqInput.forceActiveFocus(); }
   visible: drawerRoot.autoeqOpen
   Layout.fillWidth: true
@@ -48,6 +49,10 @@ BorderSurface {
           if (drawerRoot.hostWidget && text.trim().length > 0) {
             drawerRoot.hostWidget.searchAutoEq(text.trim());
           }
+        }
+        Keys.onEscapePressed: function(event) {
+          drawerRoot.escapeRequested();
+          event.accepted = true;
         }
       }
 

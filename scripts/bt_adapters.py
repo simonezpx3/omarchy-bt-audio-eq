@@ -1,13 +1,13 @@
 """BlueZ multi-adapter discovery, pairing, and state persistence helpers."""
 
 import json
-import os
 import re
 import subprocess
-import tempfile
 from pathlib import Path
 
-LAST_DEVICE_PATH = Path.home() / ".local/state/simonez-btquality/last_device.json"
+from fs_safety import atomic_write_text, read_bounded_text, run_c_cmd, trusted_home
+
+LAST_DEVICE_PATH = trusted_home() / ".local/state/simonez-btquality/last_device.json"
 HEX_CHARS = set("0123456789abcdefABCDEF")
 
 
@@ -28,10 +28,14 @@ def card_to_mac(card_name: str) -> str:
 def load_last_bt_device() -> dict:
     """Load last seen Bluetooth audio device {mac, name} from state file."""
     try:
-        if LAST_DEVICE_PATH.exists():
-            data = json.loads(LAST_DEVICE_PATH.read_text(encoding="utf-8"))
+        raw = read_bounded_text(LAST_DEVICE_PATH, max_bytes=4096)
+        if raw is not None:
+            data = json.loads(raw)
             if isinstance(data, dict) and is_mac(str(data.get("mac", ""))):
-                return data
+                return {
+                    "mac": str(data["mac"]).upper(),
+                    "name": str(data.get("name", ""))[:128],
+                }
     except (OSError, ValueError):
         pass
     return {}
@@ -42,38 +46,21 @@ def save_last_bt_device(mac: str, name: str = "") -> None:
     if not is_mac(mac):
         return
     try:
-        LAST_DEVICE_PATH.parent.mkdir(parents=True, exist_ok=True)
-        fd, tmp_name = tempfile.mkstemp(
-            prefix=f".{LAST_DEVICE_PATH.name}.",
-            dir=str(LAST_DEVICE_PATH.parent),
-        )
-        try:
-            os.fchmod(fd, 0o600)
-            with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                fh.write(json.dumps({"mac": mac, "name": name}))
-            os.replace(tmp_name, LAST_DEVICE_PATH)
-        except Exception:
-            try:
-                os.unlink(tmp_name)
-            except OSError:
-                pass
-            raise
+        payload = json.dumps({"mac": mac.upper(), "name": str(name)[:128]})
+        atomic_write_text(LAST_DEVICE_PATH, payload, mode=0o600, max_bytes=4096)
     except OSError:
         pass
 
 
 def first_paired_device_on_adapter(ctrl_mac: str) -> tuple[str, str]:
     """Return (mac, name) of the first paired device on controller ctrl_mac."""
-    if not ctrl_mac:
+    if not is_mac(ctrl_mac):
         return "", ""
     try:
-        res = subprocess.run(
+        res = run_c_cmd(
             ["bluetoothctl"],
-            input=f"select {ctrl_mac}\ndevices Paired\nquit\n",
-            capture_output=True,
-            text=True,
+            input_text=f"select {ctrl_mac}\ndevices Paired\nquit\n",
             timeout=2,
-            check=False,
         )
         for line in res.stdout.splitlines():
             parts = line.strip().split(None, 2)
@@ -86,16 +73,13 @@ def first_paired_device_on_adapter(ctrl_mac: str) -> tuple[str, str]:
 
 def _is_device_paired_on_adapter(ctrl_mac: str, dev_mac: str) -> bool:
     """Check if dev_mac is paired on controller ctrl_mac via bluetoothctl."""
-    if not ctrl_mac or not dev_mac:
+    if not (is_mac(ctrl_mac) and is_mac(dev_mac)):
         return False
     try:
-        res = subprocess.run(
+        res = run_c_cmd(
             ["bluetoothctl"],
-            input=f"select {ctrl_mac}\ninfo {dev_mac}\nquit\n",
-            capture_output=True,
-            text=True,
+            input_text=f"select {ctrl_mac}\ninfo {dev_mac}\nquit\n",
             timeout=2,
-            check=False,
         )
         return bool(re.search(r"Paired:\s*yes", res.stdout, re.IGNORECASE))
     except (OSError, subprocess.SubprocessError):
@@ -107,7 +91,7 @@ def _get_adapter_powered(hci_name: str) -> bool:
     if not re.match(r"^hci\d+$", hci_name):
         return False
     try:
-        res = subprocess.run(
+        res = run_c_cmd(
             [
                 "busctl",
                 "get-property",
@@ -116,10 +100,7 @@ def _get_adapter_powered(hci_name: str) -> bool:
                 "org.bluez.Adapter1",
                 "Powered",
             ],
-            capture_output=True,
-            text=True,
             timeout=2,
-            check=False,
         )
         return res.returncode == 0 and "true" in res.stdout.lower()
     except (OSError, subprocess.SubprocessError):
@@ -135,7 +116,7 @@ def get_bt_adapters(active_hci: str = "", active_card: str = "") -> list[dict]:
             if not re.match(r"^hci\d+$", entry.name):
                 continue
             try:
-                dbus_res = subprocess.run(
+                dbus_res = run_c_cmd(
                     [
                         "busctl",
                         "get-property",
@@ -144,10 +125,7 @@ def get_bt_adapters(active_hci: str = "", active_card: str = "") -> list[dict]:
                         "org.bluez.Adapter1",
                         "Address",
                     ],
-                    capture_output=True,
-                    text=True,
                     timeout=2,
-                    check=False,
                 )
                 quoted = dbus_res.stdout.split('"')
                 if dbus_res.returncode == 0 and len(quoted) >= 2 and is_mac(quoted[1]):
@@ -157,13 +135,7 @@ def get_bt_adapters(active_hci: str = "", active_card: str = "") -> list[dict]:
 
     adapters: list[dict] = []
     try:
-        res = subprocess.run(
-            ["bluetoothctl", "list"],
-            capture_output=True,
-            text=True,
-            timeout=2,
-            check=False,
-        )
+        res = run_c_cmd(["bluetoothctl", "list"], timeout=2)
         if res.returncode == 0:
             for line in res.stdout.splitlines():
                 parts = line.strip().split(None, 2)
@@ -210,14 +182,12 @@ def get_bt_adapters(active_hci: str = "", active_card: str = "") -> list[dict]:
 
 def _parse_upower_percentage(device_path: str) -> int | None:
     """Return integer battery percentage (0-100) from a UPower device path, or None."""
+    if not device_path.startswith("/org/freedesktop/UPower/devices/") or not re.fullmatch(
+        r"[/A-Za-z0-9._:-]+", device_path
+    ):
+        return None
     try:
-        res = subprocess.run(
-            ["upower", "-i", device_path],
-            capture_output=True,
-            text=True,
-            timeout=2,
-            check=False,
-        )
+        res = run_c_cmd(["upower", "-i", "--", device_path], timeout=2)
         if res.returncode == 0:
             m = re.search(r"percentage:\s*(\d+)%", res.stdout)
             if m:
@@ -236,15 +206,17 @@ def get_bt_battery_telemetry(mac: str, hci: str = "") -> dict:
         "batteryRight": None,
         "batteryCase": None,
     }
-    if not mac:
+    if not is_mac(mac):
         return result
 
     mac_under = mac.strip().upper().replace(":", "_")
     hci_name = hci.strip() or "hci0"
+    if not re.fullmatch(r"hci\d+", hci_name):
+        return result
     bluez_path = f"/org/bluez/{hci_name}/dev_{mac_under}"
 
     try:
-        res = subprocess.run(
+        res = run_c_cmd(
             [
                 "busctl",
                 "get-property",
@@ -253,10 +225,7 @@ def get_bt_battery_telemetry(mac: str, hci: str = "") -> dict:
                 "org.bluez.Battery1",
                 "Percentage",
             ],
-            capture_output=True,
-            text=True,
             timeout=2,
-            check=False,
         )
         if res.returncode == 0:
             m = re.match(r"^\s*y\s+(\d+)\s*$", res.stdout)
@@ -271,13 +240,7 @@ def get_bt_battery_telemetry(mac: str, hci: str = "") -> dict:
         )
 
     try:
-        up_list = subprocess.run(
-            ["upower", "-e"],
-            capture_output=True,
-            text=True,
-            timeout=2,
-            check=False,
-        )
+        up_list = run_c_cmd(["upower", "-e"], timeout=2)
         if up_list.returncode == 0:
             for line in up_list.stdout.splitlines():
                 up_path = line.strip()

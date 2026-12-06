@@ -15,7 +15,6 @@ Panel {
 
   property var anchorItem: null
   property var hostWidget: null
-  property bool autoeqOpen: false
 
   readonly property color foreground: (root.bar && root.bar.foreground) ? root.bar.foreground : Commons.Color.foreground
   readonly property color background: Commons.Color.background
@@ -81,11 +80,9 @@ Panel {
       spacing: Style.space(10)
 
       Keys.onPressed: function(event) {
-        if (false) {
-          if (event.key === Qt.Key_Escape) {
-            eqSection.autoeqOpen = false;
-            event.accepted = true;
-          }
+        if (eqSection.autoeqOpen && event.key === Qt.Key_Escape) {
+          eqSection.autoeqOpen = false;
+          event.accepted = true;
           return;
         }
         if (event.key === Qt.Key_Escape) {
@@ -165,7 +162,7 @@ Panel {
           anchors.verticalCenter: parent.verticalCenter
           readonly property bool hasBattery: Boolean(root.hostWidget && root.hostWidget.deviceName && root.tel && root.tel.battery !== undefined && root.tel.battery !== null && root.tel.battery >= 0)
           readonly property int pct: hasBattery ? Number(root.tel.battery) : 0
-          readonly property color pillColor: pct <= 15 ? "#f7768e" : (pct <= 30 ? "#e0af68" : root.foreground)
+          readonly property color pillColor: pct <= 15 ? root.urgent : (pct <= 30 ? Commons.Color.warning : root.foreground)
           readonly property string splitText: {
             if (!root.tel) return "";
             const parts = [];
@@ -206,7 +203,7 @@ Panel {
               textFormat: Text.PlainText
               color: Qt.rgba(batteryPill.pillColor.r, batteryPill.pillColor.g, batteryPill.pillColor.b, 0.75)
               font.family: root.uiFont
-              font.pixelSize: Math.max(9, Style.font.caption - 2)
+              font.pixelSize: Math.max(10, Style.font.caption - 1)
             }
           }
         }
@@ -245,6 +242,7 @@ Panel {
         eqPresets: root.eqPresets
         eqLabels: root.eqLabels
         foreground: root.foreground
+        background: root.background
         accent: root.accent
         uiFont: root.uiFont
       }

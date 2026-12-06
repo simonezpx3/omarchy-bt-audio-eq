@@ -1,7 +1,5 @@
 import QtQuick
 import QtQuick.Effects
-import Quickshell
-import Quickshell.Io
 import qs.Commons as Commons
 import qs.Ui
 import "components"
@@ -16,6 +14,8 @@ BarWidget {
   property var spectrumLevels: [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]
   property var spectrumPeaks: [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]
   property bool busy: false
+  property bool pendingSync: false
+  property var pendingAction: null
   property string currentQuality: "mq"
   property string currentLabel: "MQ"
   property bool qualityConfigurable: true
@@ -58,7 +58,9 @@ BarWidget {
     batteryCase: null
   })
 
+  readonly property string pythonBin: "/usr/bin/python3"
   readonly property string scriptPath: Qt.resolvedUrl("scripts/bt_ldac_quality.py").toString().replace(/^file:\/\//, "")
+  readonly property string spectrumScriptPath: Qt.resolvedUrl("scripts/live_spectrum.py").toString().replace(/^file:\/\//, "")
 
   function safeTooltipText(val, maxLen) {
     const limit = maxLen || 80;
@@ -80,169 +82,106 @@ BarWidget {
       root.adapters = data.adapters ? data.adapters : [];
       root.codecs = data.codecs ? data.codecs : [];
       root.lastError = data.error ? String(data.error) : "";
-      if (data.telemetry) {
-        root.telemetry = data.telemetry;
-      }
-      if (data.eq) {
-        root.eqState = data.eq;
-      }
+      if (data.telemetry) root.telemetry = data.telemetry;
+      if (data.eq) root.eqState = data.eq;
     } catch (e) {
       root.lastError = "Invalid status response";
     }
   }
 
+  function applySpectrumLine(line) {
+    try {
+      const arr = JSON.parse(line);
+      if (Array.isArray(arr) && arr.length === 32) {
+        const prev = root.spectrumPeaks;
+        const nextPeaks = [];
+        for (let i = 0; i < 32; i++) {
+          const p = (prev && prev.length === 32) ? Number(prev[i]) : 0;
+          nextPeaks.push(Math.max(Number(arr[i]), Math.max(0, p - 0.006)));
+        }
+        root.spectrumPeaks = nextPeaks;
+        root.spectrumLevels = arr;
+      }
+    } catch (e) {}
+  }
+
+  function resetSpectrum() {
+    const z = [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0];
+    root.spectrumPeaks = z;
+    root.spectrumLevels = z;
+  }
+
   function refresh() {
     if (statusProc.running || setProc.running) return;
-    statusProc.command = ["python3", "-B", root.scriptPath, "get"];
+    statusProc.command = [root.pythonBin, "-I", "-B", root.scriptPath, "get"];
     statusProc.running = true;
   }
 
-  function setQuality(mode) {
+  function syncAudio() {
     if (setProc.running) return;
-    root.busy = true;
+    if (statusProc.running) {
+      root.pendingSync = true;
+      return;
+    }
+    statusProc.command = [root.pythonBin, "-I", "-B", root.scriptPath, "sync"];
+    statusProc.running = true;
+  }
+
+  function runAction(subArgs, markBusy) {
+    if (markBusy) root.busy = true;
+    if (setProc.running) {
+      root.pendingAction = { args: subArgs, busy: Boolean(markBusy) };
+      return;
+    }
     root.lastError = "";
-    setProc.command = ["python3", "-B", root.scriptPath, "set", String(mode)];
+    setProc.command = [root.pythonBin, "-I", "-B", root.scriptPath].concat(subArgs);
     setProc.running = true;
   }
 
-  function setCodec(profileName) {
-    if (setProc.running) return;
-    root.lastError = "";
-    setProc.command = ["python3", "-B", root.scriptPath, "codec-set", String(profileName)];
-    setProc.running = true;
-  }
-
-  function setSampleRate(hz) {
-    if (setProc.running) return;
-    root.lastError = "";
-    setProc.command = ["python3", "-B", root.scriptPath, "rate-set", String(hz)];
-    setProc.running = true;
-  }
-
-  function setAdapter(hciName) {
-    if (setProc.running) return;
-    root.busy = true;
-    root.lastError = "";
-    setProc.command = ["python3", "-B", root.scriptPath, "adapter-set", String(hciName)];
-    setProc.running = true;
-  }
-
-  function setAdapterPower(hciName, enabled) {
-    if (setProc.running) return;
-    root.busy = true;
-    root.lastError = "";
-    setProc.command = ["python3", "-B", root.scriptPath, "adapter-power", String(hciName), enabled ? "on" : "off"];
-    setProc.running = true;
-  }
-
-  function toggleEq() {
-    if (setProc.running) return;
-    root.lastError = "";
-    setProc.command = ["python3", "-B", root.scriptPath, "eq-toggle"];
-    setProc.running = true;
-  }
-
-  function setEqPreset(name) {
-    if (setProc.running) return;
-    root.lastError = "";
-    setProc.command = ["python3", "-B", root.scriptPath, "eq-preset", String(name)];
-    setProc.running = true;
-  }
-
-  function adjustEqBand(idx, delta) {
-    if (setProc.running) return;
-    root.lastError = "";
-    setProc.command = ["python3", "-B", root.scriptPath, "eq-band", String(idx), String(delta)];
-    setProc.running = true;
-  }
-
-  function setEqBandValue(idx, val) {
-    if (setProc.running) return;
-    root.lastError = "";
-    setProc.command = ["python3", "-B", root.scriptPath, "eq-set", String(idx), String(val)];
-    setProc.running = true;
-  }
-
-  function saveCustomEq() {
-    if (setProc.running) return;
-    root.lastError = "";
-    setProc.command = ["python3", "-B", root.scriptPath, "eq-save-custom"];
-    setProc.running = true;
-  }
-
-  function resetCustomEq() {
-    if (setProc.running) return;
-    root.lastError = "";
-    setProc.command = ["python3", "-B", root.scriptPath, "eq-reset-custom"];
-    setProc.running = true;
-  }
+  function setQuality(mode) { root.runAction(["set", "--", String(mode)], true); }
+  function setCodec(profileName) { root.runAction(["codec-set", "--", String(profileName)], false); }
+  function setSampleRate(hz) { root.runAction(["rate-set", "--", String(hz)], false); }
+  function setAdapter(hciName) { root.runAction(["adapter-set", "--", String(hciName)], true); }
+  function setAdapterPower(hciName, enabled) { root.runAction(["adapter-power", "--", String(hciName), enabled ? "on" : "off"], true); }
+  function toggleEq() { root.runAction(["eq-toggle"], false); }
+  function setEqPreset(name) { root.runAction(["eq-preset", "--", String(name)], false); }
+  function setEqBandValue(idx, val) { root.runAction(["eq-set", "--", String(idx), String(val)], false); }
+  function resetCustomEq() { root.runAction(["eq-reset-custom"], false); }
+  function applyAutoEq(relPath, label) { root.runAction(["autoeq-apply", "--", String(relPath), String(label)], false); }
+  function toggleAutoEq() { root.runAction(["autoeq-toggle"], false); }
+  function togglePreamp() { root.runAction(["preamp-toggle"], false); }
+  function toggleWaveOverlay() { root.waveOverlayEnabled = !root.waveOverlayEnabled; }
 
   function searchAutoEq(query) {
     if (autoeqSearchProc.running) return;
     root.autoeqSearching = true;
     root.lastError = "";
-    autoeqSearchProc.command = ["python3", "-B", root.scriptPath, "autoeq-search", String(query)];
+    autoeqSearchProc.command = [root.pythonBin, "-I", "-B", root.scriptPath, "autoeq-search", "--", String(query)];
     autoeqSearchProc.running = true;
-  }
-
-  function applyAutoEq(relPath, label) {
-    if (setProc.running) return;
-    root.lastError = "";
-    setProc.command = ["python3", "-B", root.scriptPath, "autoeq-apply", String(relPath), String(label)];
-    setProc.running = true;
-  }
-
-  function toggleWaveOverlay() {
-    root.waveOverlayEnabled = !root.waveOverlayEnabled;
-  }
-
-  function toggleAutoEq() {
-    if (setProc.running) return;
-    root.lastError = "";
-    setProc.command = ["python3", "-B", root.scriptPath, "autoeq-toggle"];
-    setProc.running = true;
-  }
-
-  function togglePreamp() {
-    if (setProc.running) return;
-    root.lastError = "";
-    setProc.command = ["python3", "-B", root.scriptPath, "preamp-toggle"];
-    setProc.running = true;
   }
 
   function open() {
     root.opened = true;
     root.refresh();
-    if (panelLoader.item) {
-      panelLoader.item.open();
-    }
+    if (panelLoader.item) panelLoader.item.open();
   }
 
   function close() {
-    if (panelLoader.item) {
-      panelLoader.item.close();
-    }
+    if (panelLoader.item) panelLoader.item.close();
     root.opened = false;
   }
 
   function toggle() {
-    if (root.opened) {
-      root.close();
-    } else {
-      root.open();
-    }
+    if (root.opened) root.close();
+    else root.open();
   }
 
-  function togglePanel() {
-    root.toggle();
-  }
+  function togglePanel() { root.toggle(); }
 
   readonly property bool popoutSwitchClosing: panelLoader.item ? panelLoader.item.popoutSwitchClosing === true : false
 
   function closeForPopoutSwitch() {
-    if (panelLoader.item) {
-      panelLoader.item.closeForPopoutSwitch();
-    }
+    if (panelLoader.item) panelLoader.item.closeForPopoutSwitch();
     root.opened = false;
   }
 
@@ -267,17 +206,27 @@ BarWidget {
       if (!wasOverflowed && stdoutText.length > 0) {
         root.applyStatus(stdoutText);
       }
+      if (root.pendingSync) {
+        root.pendingSync = false;
+        root.syncAudio();
+      }
     }
   }
 
   BoundedProcess {
     id: setProc
     onFinished: function(stdoutText, stderrText, wasOverflowed) {
-      root.busy = false;
       if (!wasOverflowed && stdoutText.length > 0) {
         root.applyStatus(stdoutText);
       } else if (stderrText.length > 0 && root.lastError.length === 0) {
         root.lastError = stderrText;
+      }
+      if (root.pendingAction !== null) {
+        const next = root.pendingAction;
+        root.pendingAction = null;
+        root.runAction(next.args, next.busy);
+      } else {
+        root.busy = false;
       }
     }
   }
@@ -307,34 +256,10 @@ BarWidget {
     onTriggered: root.refresh()
   }
 
-  Timer {
-    id: subscribeDebounce
-    interval: 250
-    repeat: false
-    onTriggered: root.refresh()
-  }
-
-  Timer {
-    id: pactlRestartTimer
-    interval: 2000
-    repeat: false
-    onTriggered: {
-      if (!pactlSubscribeProc.running) pactlSubscribeProc.running = true;
-    }
-  }
-
-  Process {
-    id: pactlSubscribeProc
-    command: ["pactl", "subscribe"]
-    running: true
-    stdout: SplitParser {
-      onRead: function(line) {
-        if (line.indexOf("on card") !== -1 || line.indexOf("on sink") !== -1) {
-          subscribeDebounce.restart();
-        }
-      }
-    }
-    onExited: pactlRestartTimer.restart()
+  AudioStreamWatcher {
+    hostWidget: root
+    activeSpectrum: root.opened || root.waveOverlayEnabled
+    spectrumScriptPath: root.spectrumScriptPath
   }
 
   WidgetButton {
@@ -347,13 +272,11 @@ BarWidget {
         if (root.busy) return (root.bar && root.bar.vertical) ? "..." : "EQ ...";
         return "EQ" + (xruns ? (" " + xruns) : "");
       }
-      const c = (root.telemetry && root.telemetry.codec) ? root.telemetry.codec : "LDAC";
+      const c = root.safeTooltipText((root.telemetry && root.telemetry.codec) ? root.telemetry.codec : "LDAC", 16);
       if (root.busy) return (root.bar && root.bar.vertical) ? "..." : (c + " ...");
-      if (!root.qualityConfigurable) {
-        return c + (xruns ? (" " + xruns) : "");
-      }
-      if (root.bar && root.bar.vertical) return root.currentLabel + xruns;
-      return c + " " + root.currentLabel + (xruns ? (" " + xruns) : "");
+      if (!root.qualityConfigurable) return root.safeTooltipText(c + (xruns ? (" " + xruns) : ""), 32);
+      if (root.bar && root.bar.vertical) return root.safeTooltipText(root.currentLabel + xruns, 32);
+      return root.safeTooltipText(c + " " + root.currentLabel + (xruns ? (" " + xruns) : ""), 32);
     }
     labelVisible: false
     fixedWidth: (root.bar && root.bar.vertical) ? -1 : Commons.Style.bar.iconSlot
@@ -416,45 +339,12 @@ BarWidget {
         if (root.telemetry.batteryCase !== null && root.telemetry.batteryCase !== undefined) parts.push("C" + root.telemetry.batteryCase);
         if (parts.length > 0) batInfo += " (" + parts.join(" ") + ")";
       }
-      return "Bluetooth " + codec + " // " + qInfo + " · Live: " + liveQ + "\n" + dev + root.safeTooltipText(batInfo, 32) + " · ERR: " + xruns + "\nLeft click: Switch quality · Right click: Wave (" + waveState + ")";
+      return "Bluetooth " + codec + " // " + qInfo + " · Live: " + liveQ + "\n" + dev + root.safeTooltipText(batInfo, 32) + " · ERR: " + xruns + "\nLeft click: Open panel · Right click: Wave (" + waveState + ")";
     }
 
     onPressed: function(btn) {
-      if (btn === Qt.RightButton || btn === 3) {
-        root.toggleWaveOverlay();
-      } else {
-        root.togglePanel();
-      }
-    }
-  }
-
-  Process {
-    id: spectrumProc
-    running: root.opened || root.waveOverlayEnabled
-    command: ["python3", "-B", Qt.resolvedUrl("scripts/live_spectrum.py").toString().replace(/^file:\/\//, "")]
-    stdout: SplitParser {
-      onRead: function(line) {
-        try {
-          const arr = JSON.parse(line);
-          if (Array.isArray(arr) && arr.length === 32) {
-            const prev = root.spectrumPeaks;
-            const nextPeaks = [];
-            for (let i = 0; i < 32; i++) {
-              const p = (prev && prev.length === 32) ? Number(prev[i]) : 0;
-              nextPeaks.push(Math.max(Number(arr[i]), Math.max(0, p - 0.006)));
-            }
-            root.spectrumPeaks = nextPeaks;
-            root.spectrumLevels = arr;
-          }
-        } catch (e) {}
-      }
-    }
-    onRunningChanged: {
-      if (!running) {
-        const z = [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0];
-        root.spectrumPeaks = z;
-        root.spectrumLevels = z;
-      }
+      if (btn === Qt.RightButton || btn === 3) root.toggleWaveOverlay();
+      else root.togglePanel();
     }
   }
 

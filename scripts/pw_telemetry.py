@@ -2,7 +2,6 @@
 
 import re
 import subprocess
-from pathlib import Path
 
 from eq_manager import (
     AAC_MODE_RE,
@@ -14,12 +13,16 @@ from eq_manager import (
     VALID_MODES,
     _load_pw_dump,
 )
+from fs_safety import read_bounded_text, run_c_cmd
 
 
 def read_quality() -> str:
-    if not CONF_PATH.exists():
+    try:
+        text = read_bounded_text(CONF_PATH, max_bytes=65536)
+    except OSError:
         return "mq"
-    text = CONF_PATH.read_text(encoding="utf-8")
+    if not text:
+        return "mq"
     match = QUALITY_RE.search(text)
     if not match:
         return "mq"
@@ -28,9 +31,12 @@ def read_quality() -> str:
 
 
 def read_aac_mode() -> str:
-    if not CONF_PATH.exists():
+    try:
+        text = read_bounded_text(CONF_PATH, max_bytes=65536)
+    except OSError:
         return "5"
-    text = CONF_PATH.read_text(encoding="utf-8")
+    if not text:
+        return "5"
     match = AAC_MODE_RE.search(text)
     if not match:
         return "5"
@@ -40,13 +46,7 @@ def read_aac_mode() -> str:
 
 def get_bt_device_info() -> tuple[str, str, str, str, list[dict]]:
     try:
-        res = subprocess.run(
-            ["pactl", "list", "cards"],
-            capture_output=True,
-            text=True,
-            timeout=3,
-            check=False,
-        )
+        res = run_c_cmd(["pactl", "list", "cards"], timeout=3)
         if res.returncode != 0:
             return "", "", "", "", []
         candidates: list[tuple[str, str, str, str, list[dict]]] = []
@@ -101,13 +101,7 @@ def get_sink_telemetry() -> dict:
         "isBluetooth": False,
     }
     try:
-        res = subprocess.run(
-            ["pactl", "list", "sinks"],
-            capture_output=True,
-            text=True,
-            timeout=3,
-            check=False,
-        )
+        res = run_c_cmd(["pactl", "list", "sinks"], timeout=3)
         if res.returncode != 0:
             return data
         blocks = res.stdout.split("Sink #")
@@ -131,13 +125,7 @@ def get_sink_telemetry() -> dict:
 
         # No BT sink connected: inspect active system sink (e.g. ALSA speakers/DAC)
         default_sink = ""
-        ds = subprocess.run(
-            ["pactl", "get-default-sink"],
-            capture_output=True,
-            text=True,
-            timeout=2,
-            check=False,
-        )
+        ds = run_c_cmd(["pactl", "get-default-sink"], timeout=2)
         if ds.returncode == 0:
             cand = ds.stdout.strip()
             if cand and cand != "effect_input.bt_eq" and "bluez_output." not in cand:
@@ -197,13 +185,7 @@ def get_pw_top_telemetry(target_sink: str = "") -> dict:
         "xruns": 0,
     }
     try:
-        res = subprocess.run(
-            ["pw-top", "-b", "-n", "1"],
-            capture_output=True,
-            text=True,
-            timeout=3,
-            check=False,
-        )
+        res = run_c_cmd(["pw-top", "-b", "-n", "1"], timeout=3)
         if res.returncode != 0:
             return data
         for line in res.stdout.splitlines():
@@ -227,7 +209,10 @@ def get_pw_top_telemetry(target_sink: str = "") -> dict:
 
 def get_usb_power_telemetry(hci: str = "") -> dict:
     data = {"hci": hci, "usbPower": "", "usbStatus": "", "adapterHw": ""}
+    if hci and not re.fullmatch(r"hci\d+", hci):
+        return data
     try:
+        from pathlib import Path
         candidates = [Path(f"/sys/class/bluetooth/{hci}/device")] if hci else sorted(Path("/sys/class/bluetooth").glob("hci*/device"))
         for bt_path in candidates:
             if not bt_path.exists():
@@ -240,15 +225,15 @@ def get_usb_power_telemetry(hci: str = "") -> dict:
                     stat = parent / "power/runtime_status"
                     mfg_f = parent / "manufacturer"
                     prod_f = parent / "product"
-                    mfg = mfg_f.read_text(encoding="utf-8", errors="ignore").strip().replace("_", " ") if mfg_f.exists() else ""
-                    prod = prod_f.read_text(encoding="utf-8", errors="ignore").strip().replace("_", " ") if prod_f.exists() else ""
+                    mfg = mfg_f.read_text(encoding="utf-8", errors="ignore")[:128].strip().replace("_", " ") if mfg_f.exists() else ""
+                    prod = prod_f.read_text(encoding="utf-8", errors="ignore")[:128].strip().replace("_", " ") if prod_f.exists() else ""
                     if mfg and prod and not prod.lower().startswith(mfg.lower()):
                         hw_name = f"{mfg} {prod}"
                     else:
                         hw_name = prod or mfg
                     data["hci"] = data["hci"] or bt_path.parent.name
-                    data["usbPower"] = ctrl.read_text().strip()
-                    data["usbStatus"] = stat.read_text().strip() if stat.exists() else ""
+                    data["usbPower"] = ctrl.read_text()[:32].strip()
+                    data["usbStatus"] = stat.read_text()[:32].strip() if stat.exists() else ""
                     data["adapterHw"] = hw_name
                     return data
     except (OSError, subprocess.SubprocessError, ValueError):
@@ -305,13 +290,7 @@ def get_system_rate_info() -> tuple[int, int]:
     force_rate = 0
     clock_rate = 48000
     try:
-        res = subprocess.run(
-            ["pw-metadata", "-n", "settings", "0"],
-            capture_output=True,
-            text=True,
-            timeout=2,
-            check=False,
-        )
+        res = run_c_cmd(["pw-metadata", "-n", "settings", "0"], timeout=2)
         if res.returncode == 0:
             for line in res.stdout.splitlines():
                 if "key:'clock.force-rate'" in line:
@@ -375,20 +354,8 @@ def set_sample_rate(hz_str: str, build_status_fn=None) -> dict:
 
     allowed_val = "[ 44100 48000 88200 96000 192000 ]"
     try:
-        r1 = subprocess.run(
-            ["pw-metadata", "-n", "settings", "0", "clock.allowed-rates", allowed_val],
-            capture_output=True,
-            text=True,
-            timeout=3,
-            check=False,
-        )
-        r2 = subprocess.run(
-            ["pw-metadata", "-n", "settings", "0", "clock.force-rate", str(hz)],
-            capture_output=True,
-            text=True,
-            timeout=3,
-            check=False,
-        )
+        r1 = run_c_cmd(["pw-metadata", "-n", "settings", "0", "clock.allowed-rates", allowed_val], timeout=3)
+        r2 = run_c_cmd(["pw-metadata", "-n", "settings", "0", "clock.force-rate", str(hz)], timeout=3)
     except (OSError, subprocess.TimeoutExpired) as exc:
         return (build_status_fn or (lambda **kw: kw))(ok=False, error=f"Failed to set sample rate via pw-metadata: {exc}")
     if r1.returncode != 0 or r2.returncode != 0:

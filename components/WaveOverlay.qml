@@ -6,6 +6,7 @@ import qs.Commons as Commons
 PanelWindow {
   id: waveRoot
   property var hostWidget: null
+  screen: (waveRoot.hostWidget && waveRoot.hostWidget.bar && waveRoot.hostWidget.bar.screen) ? waveRoot.hostWidget.bar.screen : (Quickshell.screens.length > 0 ? Quickshell.screens[0] : null)
 
   anchors {
     bottom: true
@@ -45,7 +46,7 @@ PanelWindow {
       const n = lvls.length;
       const gap = 0;
       const halfW = (width - gap) / 2;
-      const c = (waveRoot.hostWidget.accent) ? waveRoot.hostWidget.accent : Commons.Color.accent;
+      const c = (waveRoot.hostWidget && waveRoot.hostWidget.bar && waveRoot.hostWidget.bar.accent) ? waveRoot.hostWidget.bar.accent : Commons.Color.accent;
 
       function traceSpline(pts) {
         ctx.beginPath();

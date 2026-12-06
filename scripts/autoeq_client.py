@@ -4,14 +4,21 @@ import json
 import math
 import os
 import re
-import tempfile
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from pathlib import Path
 
-AUTOEQ_INDEX_CACHE = Path.home() / ".local/state/simonez-btquality/autoeq_index.json"
+from fs_safety import (
+    atomic_write_text as _atomic_write_text,
+)
+from fs_safety import (
+    read_bounded_text,
+    trusted_home,
+    unlink_non_symlink,
+)
+
+AUTOEQ_INDEX_CACHE = trusted_home() / ".local/state/simonez-btquality/autoeq_index.json"
 AUTOEQ_INDEX_URL = "https://raw.githubusercontent.com/jaakkopasanen/AutoEq/master/results/INDEX.md"
 AUTOEQ_RESULTS_BASE = "https://raw.githubusercontent.com/jaakkopasanen/AutoEq/master/results/"
 AUTOEQ_LINE_RE = re.compile(r"^- \[([^\]]+)\]\(\./([^)]+)\)\s+by\s+(.+)$")
@@ -32,29 +39,9 @@ MAX_FILTER_GAIN = 15.0
 
 MAX_INDEX_BYTES = 2 * 1024 * 1024
 MAX_PROFILE_BYTES = 128 * 1024
+MAX_INDEX_ENTRIES = 20000
+MAX_ENTRY_STR_LEN = 256
 ALLOWED_AUTOEQ_HOST = "raw.githubusercontent.com"
-
-
-def _atomic_write_bytes(path: Path, data: bytes, mode: int = 0o600) -> None:
-    if path.is_symlink():
-        raise OSError(f"Refusing to overwrite symlink: {path}")
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
-    try:
-        os.fchmod(fd, mode)
-        with os.fdopen(fd, "wb") as fh:
-            fh.write(data)
-        os.replace(tmp_name, path)
-    except Exception:
-        try:
-            os.unlink(tmp_name)
-        except OSError:
-            pass
-        raise
-
-
-def _atomic_write_text(path: Path, content: str, mode: int = 0o600) -> None:
-    _atomic_write_bytes(path, content.encode("utf-8"), mode=mode)
 
 
 class _AllowlistedRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -73,7 +60,7 @@ def _fetch_bounded_text(url: str, max_bytes: int) -> str:
     if parsed.scheme != "https" or parsed.netloc != ALLOWED_AUTOEQ_HOST:
         raise ValueError("Disallowed AutoEq URL")
     req = urllib.request.Request(url, headers={"User-Agent": "simonez-btquality/1.0"})
-    opener = urllib.request.build_opener(_AllowlistedRedirectHandler())
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _AllowlistedRedirectHandler())
     with opener.open(req, timeout=10) as resp:
         final_parsed = urllib.parse.urlparse(resp.geturl())
         if final_parsed.scheme != "https" or final_parsed.netloc != ALLOWED_AUTOEQ_HOST:
@@ -116,29 +103,64 @@ def _sanitize_autoeq_filters(raw_filters: list[dict]) -> list[dict]:
     return sanitized
 
 
+def _sanitize_index_entries(raw: object) -> list[dict] | None:
+    if not isinstance(raw, list):
+        return None
+    out: list[dict] = []
+    for item in raw[:MAX_INDEX_ENTRIES]:
+        if not isinstance(item, dict):
+            continue
+        name = item.get("name")
+        path = item.get("path")
+        source = item.get("source")
+        if not (isinstance(name, str) and isinstance(path, str) and isinstance(source, str)):
+            continue
+        name_s, path_s, src_s = name.strip(), path.strip(), source.strip()
+        if not (1 <= len(name_s) <= MAX_ENTRY_STR_LEN and 1 <= len(path_s) <= MAX_ENTRY_STR_LEN and 1 <= len(src_s) <= MAX_ENTRY_STR_LEN):
+            continue
+        if ".." in path_s or "://" in path_s or "\\" in path_s or path_s.startswith("/"):
+            continue
+        out.append({"name": name_s, "path": path_s, "source": src_s})
+    return out
+
+
 def ensure_autoeq_index() -> list[dict]:
-    if AUTOEQ_INDEX_CACHE.exists():
-        age = time.time() - AUTOEQ_INDEX_CACHE.stat().st_mtime
+    try:
+        st = os.lstat(AUTOEQ_INDEX_CACHE)
+        age = time.time() - st.st_mtime
         if age < 7 * 86400:
-            try:
-                return json.loads(AUTOEQ_INDEX_CACHE.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError, ValueError):
-                AUTOEQ_INDEX_CACHE.unlink(missing_ok=True)
+            raw_txt = read_bounded_text(AUTOEQ_INDEX_CACHE, max_bytes=MAX_INDEX_BYTES * 2)
+            if raw_txt is not None:
+                parsed = _sanitize_index_entries(json.loads(raw_txt))
+                if parsed is not None:
+                    return parsed
+    except (OSError, json.JSONDecodeError, ValueError):
+        try:
+            unlink_non_symlink(AUTOEQ_INDEX_CACHE)
+        except OSError:
+            pass
 
     text = _fetch_bounded_text(AUTOEQ_INDEX_URL, MAX_INDEX_BYTES)
 
     entries = []
     for line in text.splitlines():
+        if len(entries) >= MAX_INDEX_ENTRIES:
+            break
         m = AUTOEQ_LINE_RE.match(line.strip())
         if not m:
             continue
+        name_s = m.group(1).strip()[:MAX_ENTRY_STR_LEN]
+        path_s = m.group(2).strip()[:MAX_ENTRY_STR_LEN]
+        src_s = m.group(3).strip()[:MAX_ENTRY_STR_LEN]
+        if ".." in path_s or "://" in path_s or "\\" in path_s or path_s.startswith("/"):
+            continue
         entries.append({
-            "name": m.group(1).strip(),
-            "path": m.group(2).strip(),
-            "source": m.group(3).strip(),
+            "name": name_s,
+            "path": path_s,
+            "source": src_s,
         })
 
-    _atomic_write_text(AUTOEQ_INDEX_CACHE, json.dumps(entries))
+    _atomic_write_text(AUTOEQ_INDEX_CACHE, json.dumps(entries), mode=0o600)
     return entries
 
 
