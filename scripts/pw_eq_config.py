@@ -268,7 +268,7 @@ def write_pipewire_eq_conf(aeq_filters: list[dict]) -> bytes:
         "                ]\n"
         "            }\n"
         "            audio.channels = 2\n"
-        "            audio.position = [ FL FR ]\n"
+        f"            audio.position = {chr(91)} FL FR {chr(93)}\n"
         "            capture.props = {\n"
         '                node.name   = "effect_input.bt_eq"\n'
         '                media.class = Audio/Sink\n'

@@ -182,8 +182,8 @@ def get_bt_adapters(active_hci: str = "", active_card: str = "") -> list[dict]:
 
 def _parse_upower_percentage(device_path: str) -> int | None:
     """Return integer battery percentage (0-100) from a UPower device path, or None."""
-    if not device_path.startswith("/org/freedesktop/UPower/devices/") or not re.fullmatch(
-        r"[/A-Za-z0-9._:-]+", device_path
+    if not device_path.startswith("/org/freedesktop/UPower/devices/") or not all(
+        c.isalnum() or c in "/._:-" for c in device_path
     ):
         return None
     try:
