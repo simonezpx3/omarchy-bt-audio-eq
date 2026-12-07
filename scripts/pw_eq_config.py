@@ -198,11 +198,10 @@ def set_sink_volume(pct: int, sink_name: str = "effect_input.bt_eq") -> None:
 
 
 def activate_eq_sink() -> None:
-    """Set effect_input.bt_eq as default sink, unmute it, and keep its gain transparent at 100%."""
+    """Set effect_input.bt_eq as default sink and ensure it is unmuted."""
     for cmd in (
         ["pactl", "set-default-sink", "effect_input.bt_eq"],
         ["pactl", "set-sink-mute", "effect_input.bt_eq", "0"],
-        ["pactl", "set-sink-volume", "effect_input.bt_eq", "100%"],
     ):
         try:
             run_c_cmd(cmd, timeout=3)

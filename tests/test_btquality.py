@@ -178,6 +178,55 @@ class BtQualityTests(unittest.TestCase):
         self.assertFalse(payload["ok"])
         self.assertIn("PipeWire EQ lock", payload["error"])
 
+    def test_activate_eq_sink_and_apply_eq_live_preserve_sink_volume(self) -> None:
+        recorded_cmds: list[list[str]] = []
+
+        def _fake_run_cmd(cmd, timeout=3.0, input_text=None):
+            recorded_cmds.append(list(cmd))
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        with mock.patch.object(pw_eq_config, "run_c_cmd", side_effect=_fake_run_cmd):
+            pw_eq_config.activate_eq_sink()
+
+        self.assertEqual(
+            recorded_cmds,
+            [
+                ["pactl", "set-default-sink", "effect_input.bt_eq"],
+                ["pactl", "set-sink-mute", "effect_input.bt_eq", "0"],
+            ],
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            conf_path = Path(tmp) / "60-bt-eq.conf"
+            conf_path.write_text("name = eq_preamp\n", encoding="utf-8")
+            live_cmds: list[list[str]] = []
+
+            def _fake_live_cmd(cmd, timeout=3.0, input_text=None):
+                live_cmds.append(list(cmd))
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+            state = eq_manager._default_eq_state()
+            state["enabled"] = True
+            state["bands"] = [1.5] + [0.0] * 9
+
+            @contextmanager
+            def _fake_lock():
+                yield
+
+            with (
+                mock.patch.object(eq_manager, "PIPEWIRE_EQ_CONF", conf_path),
+                mock.patch.object(eq_manager, "pipewire_eq_lock", _fake_lock),
+                mock.patch.object(eq_manager, "find_eq_node_id", return_value="42"),
+                mock.patch.object(eq_manager, "run_c_cmd", side_effect=_fake_live_cmd),
+                mock.patch.object(pw_eq_config, "run_c_cmd", side_effect=_fake_live_cmd),
+            ):
+                ok, err = eq_manager.apply_eq_live(state, pw_nodes=[])
+
+            self.assertTrue(ok, err)
+            self.assertIn(["pactl", "set-default-sink", "effect_input.bt_eq"], live_cmds)
+            self.assertIn(["pactl", "set-sink-mute", "effect_input.bt_eq", "0"], live_cmds)
+            self.assertFalse(any(cmd[:2] == ["pactl", "set-sink-volume"] for cmd in live_cmds))
+
 
 if __name__ == "__main__":
     unittest.main()
